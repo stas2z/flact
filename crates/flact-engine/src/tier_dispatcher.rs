@@ -121,6 +121,21 @@ pub fn clamp_up(u: f32) -> f32 {
     u.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
 }
 
+/// Returns `true` when running on an x86_64 CPU supporting `AVX512F + AVX512VL + AVX512-VNNI`.
+#[inline(always)]
+pub fn has_avx512_vnni() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512vnni")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Returns `true` when running on an x86_64 CPU supporting `AVX2 + FMA + AVX-VNNI`.
 #[inline(always)]
 pub fn has_avx_vnni() -> bool {

@@ -13,7 +13,7 @@
 
 use flact_core::q23::{cpu_slot_to_canon, LLOYD_Q3_I8, PROG_BASE2_I8};
 use flact_core::q4::{cpu_q4_slot_to_canon, LLOYD_Q4_I8};
-use flact_engine::tier_dispatcher::{has_avx_vnni, CpuSpinPool};
+use flact_engine::tier_dispatcher::{has_avx512_vnni, has_avx_vnni, CpuSpinPool};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(target_arch = "x86_64")]
@@ -851,8 +851,63 @@ unsafe fn dpbusd_vex(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avxvnni")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
 #[inline]
+unsafe fn dpbusd_evex256(
+    mut acc: std::arch::x86_64::__m256i,
+    a_u8: std::arch::x86_64::__m256i,
+    b_i8: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    // EVEX-encoded 256-bit AVX512-VNNI `vpdpbusd ymm` (VPDPBUSD with VL), requires AVX512F+VL+VNNI.
+    acc = core::arch::x86_64::_mm256_dpbusd_epi32(acc, a_u8, b_i8);
+    acc
+}
+
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn dot_p23_best_nt<const Q3: bool, const NT: usize>(
+    b_ptr: *const u8, l_ptr: *const u8, sc: f32, xq: &Qwen4QuantInputBatch, toks: &[usize],
+) -> [f32; Q4_MAX_BATCH] {
+    if has_avx512_vnni() { dot_p23_evex_nt::<Q3, NT>(b_ptr, l_ptr, sc, xq, toks) }
+    else { dot_p23_vnni_nt::<Q3, NT>(b_ptr, l_ptr, sc, xq, toks) }
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn dot_p23_best_masked<const Q3: bool>(
+    b_ptr: *const u8, l_ptr: *const u8, sc: f32, xq: &Qwen4QuantInputBatch, toks: &[usize],
+) -> [f32; Q4_MAX_BATCH] {
+    if has_avx512_vnni() { dot_p23_evex_masked::<Q3>(b_ptr, l_ptr, sc, xq, toks) }
+    else { dot_p23_vnni_masked::<Q3>(b_ptr, l_ptr, sc, xq, toks) }
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn dot_q4_best_masked(
+    p: *const u8, sc: f32, xq: &Qwen4QuantInputBatch, toks: &[usize],
+) -> [f32; Q4_MAX_BATCH] {
+    if has_avx512_vnni() { dot_q4_evex_masked(p, sc, xq, toks) }
+    else { dot_q4_vnni_masked(p, sc, xq, toks) }
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn dot_pair_p23_best_nt<const Q3: bool, const NT: usize>(
+    gb_ptr: *const u8, gl_ptr: *const u8, g_sc: f32,
+    ub_ptr: *const u8, ul_ptr: *const u8, u_sc: f32,
+    xq: &Qwen4QuantInputBatch, toks: &[usize],
+) -> ([f32; Q4_MAX_BATCH], [f32; Q4_MAX_BATCH]) {
+    if has_avx512_vnni() { dot_pair_p23_evex_nt::<Q3, NT>(gb_ptr, gl_ptr, g_sc, ub_ptr, ul_ptr, u_sc, xq, toks) }
+    else { dot_pair_p23_vnni_nt::<Q3, NT>(gb_ptr, gl_ptr, g_sc, ub_ptr, ul_ptr, u_sc, xq, toks) }
+}
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn dot_pair_q4_best_nt<const NT: usize>(
+    gb_ptr: *const u8, g_sc: f32, ub_ptr: *const u8, u_sc: f32,
+    xq: &Qwen4QuantInputBatch, toks: &[usize],
+) -> ([f32; Q4_MAX_BATCH], [f32; Q4_MAX_BATCH]) {
+    if has_avx512_vnni() { dot_pair_q4_evex_nt::<NT>(gb_ptr, g_sc, ub_ptr, u_sc, xq, toks) }
+    else { dot_pair_q4_vnni_nt::<NT>(gb_ptr, g_sc, ub_ptr, u_sc, xq, toks) }
+}
+
 unsafe fn hsum32(v: std::arch::x86_64::__m256i) -> i32 {
     use std::arch::x86_64::*;
     let s4 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
@@ -2005,7 +2060,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let gl0 = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
                     let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
                     let (ul0, dl0) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                    let (gv0, uv0) = dot_pair_p23_vnni_nt::<true, 1>(
+                    let (gv0, uv0) = dot_pair_p23_best_nt::<true, 1>(
                         gb0.as_ptr(),
                         gl0.as_ptr(),
                         view.gate_scale_at(j),
@@ -2025,7 +2080,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let gl1 = Qwen4ColdExpertView::lsb1_gate_row(l1, j2);
                     let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
                     let (ul1, dl1) = Qwen4ColdExpertView::lsb1_neuron(l1, j2);
-                    let (gv1, uv1) = dot_pair_p23_vnni_nt::<true, 1>(
+                    let (gv1, uv1) = dot_pair_p23_best_nt::<true, 1>(
                         gb1.as_ptr(),
                         gl1.as_ptr(),
                         view.gate_scale_at(j2),
@@ -2056,7 +2111,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let gl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
                     let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
                     let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<true, 1>(
+                    let (gvals, uvals) = dot_pair_p23_best_nt::<true, 1>(
                         gb.as_ptr(),
                         gl.as_ptr(),
                         view.gate_scale_at(j),
@@ -2097,7 +2152,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let g_sc = view.gate_scale_at(j);
                     let u_sc = view.up_scale_at(j);
                     let dn_sc = view.dn_scale_at(j);
-                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<true, NT>(
+                    let (gvals, uvals) = dot_pair_p23_best_nt::<true, NT>(
                         gb.as_ptr(),
                         gl.as_ptr(),
                         g_sc,
@@ -2140,7 +2195,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     }
                     let gb0 = Qwen4ColdExpertView::base2_gate_row(b2, j);
                     let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let (gv0, uv0) = dot_pair_p23_vnni_nt::<false, 1>(
+                    let (gv0, uv0) = dot_pair_p23_best_nt::<false, 1>(
                         gb0.as_ptr(),
                         std::ptr::null(),
                         view.gate_scale_at(j),
@@ -2158,7 +2213,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let j2 = j + 1;
                     let gb1 = Qwen4ColdExpertView::base2_gate_row(b2, j2);
                     let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
-                    let (gv1, uv1) = dot_pair_p23_vnni_nt::<false, 1>(
+                    let (gv1, uv1) = dot_pair_p23_best_nt::<false, 1>(
                         gb1.as_ptr(),
                         std::ptr::null(),
                         view.gate_scale_at(j2),
@@ -2187,7 +2242,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                 if j < j1 {
                     let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
                     let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<false, 1>(
+                    let (gvals, uvals) = dot_pair_p23_best_nt::<false, 1>(
                         gb.as_ptr(),
                         std::ptr::null(),
                         view.gate_scale_at(j),
@@ -2226,7 +2281,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let g_sc = view.gate_scale_at(j);
                     let u_sc = view.up_scale_at(j);
                     let dn_sc = view.dn_scale_at(j);
-                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<false, NT>(
+                    let (gvals, uvals) = dot_pair_p23_best_nt::<false, NT>(
                         gb.as_ptr(),
                         std::ptr::null(),
                         g_sc,
@@ -2267,7 +2322,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                 let g_sc = view.gate_scale_at(j);
                 let u_sc = view.up_scale_at(j);
                 let dn_sc = view.dn_scale_at(j);
-                let (gvals, uvals) = dot_pair_q4_vnni_nt::<NT>(
+                let (gvals, uvals) = dot_pair_q4_best_nt::<NT>(
                     gq.as_ptr(),
                     g_sc,
                     uq.as_ptr(),
@@ -2540,6 +2595,7 @@ fn dispatch_dot(
     xq: &Qwen4QuantInputBatch,
     toks: &[usize],
     use_vnni: bool,
+    use_evex: bool,
 ) -> [f32; Q4_MAX_BATCH] {
     #[cfg(not(target_arch = "x86_64"))]
     let _ = use_vnni;
@@ -2547,9 +2603,15 @@ fn dispatch_dot(
     match view {
         Qwen4ColdExpertView::Q2(_) => {
             #[cfg(target_arch = "x86_64")]
+            if use_evex {
+                return unsafe {
+                    dot_p23_evex_masked::<false>(b2_or_q4.as_ptr(), std::ptr::null(), sc, xq, toks)
+                };
+            }
+            #[cfg(target_arch = "x86_64")]
             if use_vnni {
                 return unsafe {
-                    dot_p23_vnni_masked::<false>(b2_or_q4.as_ptr(), std::ptr::null(), sc, xq, toks)
+                    dot_p23_best_masked::<false>(b2_or_q4.as_ptr(), std::ptr::null(), sc, xq, toks)
                 };
             }
             dot_p23_scalar_masked::<false>(b2_or_q4, None, sc, xq, toks)
@@ -2557,17 +2619,27 @@ fn dispatch_dot(
         Qwen4ColdExpertView::Q3(_, _) => {
             let l_sl = l1_opt.expect("Q3 requires LSB-1b row");
             #[cfg(target_arch = "x86_64")]
+            if use_evex {
+                return unsafe {
+                    dot_p23_evex_masked::<true>(b2_or_q4.as_ptr(), l_sl.as_ptr(), sc, xq, toks)
+                };
+            }
+            #[cfg(target_arch = "x86_64")]
             if use_vnni {
                 return unsafe {
-                    dot_p23_vnni_masked::<true>(b2_or_q4.as_ptr(), l_sl.as_ptr(), sc, xq, toks)
+                    dot_p23_best_masked::<true>(b2_or_q4.as_ptr(), l_sl.as_ptr(), sc, xq, toks)
                 };
             }
             dot_p23_scalar_masked::<true>(b2_or_q4, Some(l_sl), sc, xq, toks)
         }
         Qwen4ColdExpertView::Q4(_) => {
             #[cfg(target_arch = "x86_64")]
+            if use_evex {
+                return unsafe { dot_q4_evex_masked(b2_or_q4.as_ptr(), sc, xq, toks) };
+            }
+            #[cfg(target_arch = "x86_64")]
             if use_vnni {
-                return unsafe { dot_q4_vnni_masked(b2_or_q4.as_ptr(), sc, xq, toks) };
+                return unsafe { dot_q4_best_masked(b2_or_q4.as_ptr(), sc, xq, toks) };
             }
             dot_q4_scalar_masked(b2_or_q4, sc, xq, toks)
         }
@@ -2660,6 +2732,7 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
     let k = keep_k.min(Q4_MOE_INTER);
     let total_rows = n_exp * Q4_MOE_INTER;
     let use_vnni = has_avx_vnni();
+    let use_evex = use_vnni && has_avx512_vnni();
     let stride_y = batch * Q4_HIDDEN;
 
     // =================================================================
@@ -2719,6 +2792,27 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
                 #[cfg(target_arch = "x86_64")]
                 if use_vnni {
                     unsafe {
+                        if use_evex {
+                          match toks.len() {
+                            1 => run_dense_chunk_evex_nt::<1>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                            ),
+                            2 => run_dense_chunk_evex_nt::<2>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                            ),
+                            3 => run_dense_chunk_evex_nt::<3>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                            ),
+                            _ => run_dense_chunk_evex_nt::<4>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                            ),
+                          }
+                          continue;
+                        }
                         match toks.len() {
                             1 => run_dense_chunk_vnni_nt::<1>(
                                 view,
@@ -2847,16 +2941,16 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
                     let vals = match view {
                         Qwen4ColdExpertView::Q2(b2) => {
                             let row = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                            dispatch_dot(view, row, None, sc, xq, toks, use_vnni)
+                            dispatch_dot(view, row, None, sc, xq, toks, use_vnni, use_evex)
                         }
                         Qwen4ColdExpertView::Q3(b2, l1) => {
                             let rb = Qwen4ColdExpertView::base2_gate_row(b2, j);
                             let rl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
-                            dispatch_dot(view, rb, Some(rl), sc, xq, toks, use_vnni)
+                            dispatch_dot(view, rb, Some(rl), sc, xq, toks, use_vnni, use_evex)
                         }
                         Qwen4ColdExpertView::Q4(q4) => {
                             let row = Qwen4ColdExpertView::q4_gate_row(q4, j);
-                            dispatch_dot(view, row, None, sc, xq, toks, use_vnni)
+                            dispatch_dot(view, row, None, sc, xq, toks, use_vnni, use_evex)
                         }
                     };
                     let mut max_sc = 0.0f32;
@@ -2893,16 +2987,16 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
                         let vals = match view {
                             Qwen4ColdExpertView::Q2(b2) => {
                                 let row = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                                dispatch_dot(view, row, None, sc, xq, toks, use_vnni)
+                                dispatch_dot(view, row, None, sc, xq, toks, use_vnni, use_evex)
                             }
                             Qwen4ColdExpertView::Q3(b2, l1) => {
                                 let rb = Qwen4ColdExpertView::base2_gate_row(b2, j);
                                 let rl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
-                                dispatch_dot(view, rb, Some(rl), sc, xq, toks, use_vnni)
+                                dispatch_dot(view, rb, Some(rl), sc, xq, toks, use_vnni, use_evex)
                             }
                             Qwen4ColdExpertView::Q4(q4) => {
                                 let row = Qwen4ColdExpertView::q4_gate_row(q4, j);
-                                dispatch_dot(view, row, None, sc, xq, toks, use_vnni)
+                                dispatch_dot(view, row, None, sc, xq, toks, use_vnni, use_evex)
                             }
                         };
                         let mut max_sc = 0.0f32;
@@ -3021,7 +3115,7 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
                                     let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
                                     let (ul0, dl0) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
                                     let uv0 = unsafe {
-                                        dot_p23_vnni_nt::<true, 1>(
+                                        dot_p23_best_nt::<true, 1>(
                                             ub0.as_ptr(),
                                             ul0.as_ptr(),
                                             view.up_scale_at(j),
@@ -3036,7 +3130,7 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
                                     let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
                                     let (ul1, dl1) = Qwen4ColdExpertView::lsb1_neuron(l1, j2);
                                     let uv1 = unsafe {
-                                        dot_p23_vnni_nt::<true, 1>(
+                                        dot_p23_best_nt::<true, 1>(
                                             ub1.as_ptr(),
                                             ul1.as_ptr(),
                                             view.up_scale_at(j2),
@@ -3066,7 +3160,7 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
                                 Qwen4ColdExpertView::Q2(b2) => {
                                     let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
                                     let uv0 = unsafe {
-                                        dot_p23_vnni_nt::<false, 1>(
+                                        dot_p23_best_nt::<false, 1>(
                                             ub0.as_ptr(),
                                             std::ptr::null(),
                                             view.up_scale_at(j),
@@ -3080,7 +3174,7 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
 
                                     let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
                                     let uv1 = unsafe {
-                                        dot_p23_vnni_nt::<false, 1>(
+                                        dot_p23_best_nt::<false, 1>(
                                             ub1.as_ptr(),
                                             std::ptr::null(),
                                             view.up_scale_at(j2),
@@ -3114,7 +3208,7 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
                             Qwen4ColdExpertView::Q2(b2) => {
                                 let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
                                 let uvals = unsafe {
-                                    dot_p23_vnni_masked::<false>(
+                                    dot_p23_best_masked::<false>(
                                         ub.as_ptr(),
                                         std::ptr::null(),
                                         view.up_scale_at(j),
@@ -3141,7 +3235,7 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
                                 let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
                                 let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
                                 let uvals = unsafe {
-                                    dot_p23_vnni_masked::<true>(
+                                    dot_p23_best_masked::<true>(
                                         ub.as_ptr(),
                                         ul.as_ptr(),
                                         view.up_scale_at(j),
@@ -3167,7 +3261,7 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
                             Qwen4ColdExpertView::Q4(q4) => {
                                 let (uq, dq) = Qwen4ColdExpertView::q4_neuron(q4, j);
                                 let uvals = unsafe {
-                                    dot_q4_vnni_masked(uq.as_ptr(), view.up_scale_at(j), xq, toks)
+                                    dot_q4_best_masked(uq.as_ptr(), view.up_scale_at(j), xq, toks)
                                 };
                                 for &t in toks {
                                     let gs =
@@ -3288,6 +3382,963 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
             let src = &scratch.partials_q4[base..base + Q4_HIDDEN];
             for pos in 0..Q4_HIDDEN {
                 dst[Q4_SLOT_TO_CANON[pos] as usize] += src[pos];
+            }
+        }
+    }
+}
+
+
+// ==== AVX512-VNNI + AVX512VL EVEX-256 mirror (runtime-dispatched on Zen 4) ====
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+unsafe fn dot_p23_evex_nt<const Q3: bool, const NT: usize>(
+    b_ptr: *const u8,
+    l_ptr: *const u8,
+    sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> [f32; Q4_MAX_BATCH] {
+    use flact_core::q23::{LLOYD_Q3_U8_BIAS, PROG_BASE2_U8_BIAS};
+    use std::arch::x86_64::*;
+
+    let lut = if Q3 {
+        _mm256_setr_epi8(
+            0, 7, 12, 16, 20, 24, 29, 36, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 7, 12, 16, 20, 24, 29, 36, 0, 0, 0, 0, 0, 0, 0, 0,
+        )
+    } else {
+        _mm256_setr_epi8(
+            0, 9, 17, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 9, 17, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        )
+    };
+    let lut_alt = if Q3 {
+        // Even-indexed 3-bit LUT for zero-shift planes 1 & 3: idx = (b & 0x0C) | (r & 0x02)
+        _mm256_setr_epi8(
+            0, 0, 7, 0, 12, 0, 16, 0, 20, 0, 24, 0, 29, 0, 36, 0,
+            0, 0, 7, 0, 12, 0, 16, 0, 20, 0, 24, 0, 29, 0, 36, 0,
+        )
+    } else {
+        // Shifted-by-2 2-bit LUT for zero-shift planes 1 & 3: idx = b & 0x0C
+        _mm256_setr_epi8(
+            0, 0, 0, 0, 9, 0, 0, 0, 17, 0, 0, 0, 26, 0, 0, 0,
+            0, 0, 0, 0, 9, 0, 0, 0, 17, 0, 0, 0, 26, 0, 0, 0,
+        )
+    };
+    let mask3 = _mm256_set1_epi8(0x03);
+    let mask6 = _mm256_set1_epi8(0x06);
+    let mask1 = _mm256_set1_epi8(0x01);
+    let maskc = _mm256_set1_epi8(0x0C);
+    let mask2 = _mm256_set1_epi8(0x02);
+
+    let t0 = toks[0];
+    let t1 = if NT >= 2 { toks[1] } else { 0 };
+    let t2 = if NT >= 3 { toks[2] } else { 0 };
+    let t3 = if NT >= 4 { toks[3] } else { 0 };
+
+    let xp0 = xq.x_p23[t0].as_ptr();
+    let xp1 = xq.x_p23[t1].as_ptr();
+    let xp2 = xq.x_p23[t2].as_ptr();
+    let xp3 = xq.x_p23[t3].as_ptr();
+
+    let mut a0 = _mm256_setzero_si256();
+    let mut a1 = _mm256_setzero_si256();
+    let mut a2 = _mm256_setzero_si256();
+    let mut a3 = _mm256_setzero_si256();
+
+    let mut off = 0usize;
+    while off < FQE_BASE2_ROW_BYTES {
+        let b = _mm256_loadu_si256(b_ptr.add(off) as *const __m256i);
+        let (w0, w1, w2, w3) = if Q3 {
+            let r = expand_lsb16_to_32(l_ptr.add(off >> 1));
+            let c0 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_add_epi8(b, b), mask6),
+                _mm256_and_si256(r, mask1),
+            );
+            let c1 = _mm256_or_si256(_mm256_and_si256(b, maskc), _mm256_and_si256(r, mask2));
+            let b_hi = _mm256_srli_epi16(b, 4);
+            let r_hi = _mm256_srli_epi16(r, 4);
+            let c2 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_add_epi8(b_hi, b_hi), mask6),
+                _mm256_and_si256(r_hi, mask1),
+            );
+            let c3 = _mm256_or_si256(
+                _mm256_and_si256(b_hi, maskc),
+                _mm256_and_si256(r_hi, mask2),
+            );
+            (
+                _mm256_shuffle_epi8(lut, c0),
+                _mm256_shuffle_epi8(lut_alt, c1),
+                _mm256_shuffle_epi8(lut, c2),
+                _mm256_shuffle_epi8(lut_alt, c3),
+            )
+        } else {
+            let b_hi = _mm256_srli_epi16(b, 4);
+            (
+                _mm256_shuffle_epi8(lut, _mm256_and_si256(b, mask3)),
+                _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(b, maskc)),
+                _mm256_shuffle_epi8(lut, _mm256_and_si256(b_hi, mask3)),
+                _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(b_hi, maskc)),
+            )
+        };
+
+        let xbase = off * 4;
+        if NT == 1 {
+            // 4 independent VNNI chains completely break 5-cycle vpdpbusd latency!
+            a0 = dpbusd_evex256(a0, w0, _mm256_load_si256(xp0.add(xbase) as *const __m256i));
+            a1 = dpbusd_evex256(a1, w1, _mm256_load_si256(xp0.add(xbase + 32) as *const __m256i));
+            a2 = dpbusd_evex256(a2, w2, _mm256_load_si256(xp0.add(xbase + 64) as *const __m256i));
+            a3 = dpbusd_evex256(a3, w3, _mm256_load_si256(xp0.add(xbase + 96) as *const __m256i));
+        } else if NT == 2 {
+            // 2 accumulators per token (a0+a2 for tok0, a1+a3 for tok1)!
+            a0 = dpbusd_evex256(a0, w0, _mm256_load_si256(xp0.add(xbase) as *const __m256i));
+            a1 = dpbusd_evex256(a1, w0, _mm256_load_si256(xp1.add(xbase) as *const __m256i));
+            a2 = dpbusd_evex256(a2, w1, _mm256_load_si256(xp0.add(xbase + 32) as *const __m256i));
+            a3 = dpbusd_evex256(a3, w1, _mm256_load_si256(xp1.add(xbase + 32) as *const __m256i));
+            a0 = dpbusd_evex256(a0, w2, _mm256_load_si256(xp0.add(xbase + 64) as *const __m256i));
+            a1 = dpbusd_evex256(a1, w2, _mm256_load_si256(xp1.add(xbase + 64) as *const __m256i));
+            a2 = dpbusd_evex256(a2, w3, _mm256_load_si256(xp0.add(xbase + 96) as *const __m256i));
+            a3 = dpbusd_evex256(a3, w3, _mm256_load_si256(xp1.add(xbase + 96) as *const __m256i));
+        } else {
+            macro_rules! mac_plane {
+                ($w:expr, $xoff:expr) => {
+                    a0 = dpbusd_evex256(a0, $w, _mm256_load_si256(xp0.add($xoff) as *const __m256i));
+                    a1 = dpbusd_evex256(a1, $w, _mm256_load_si256(xp1.add($xoff) as *const __m256i));
+                    a2 = dpbusd_evex256(a2, $w, _mm256_load_si256(xp2.add($xoff) as *const __m256i));
+                    if NT >= 4 {
+                        a3 = dpbusd_evex256(a3, $w, _mm256_load_si256(xp3.add($xoff) as *const __m256i));
+                    }
+                };
+            }
+            mac_plane!(w0, xbase);
+            mac_plane!(w1, xbase + 32);
+            mac_plane!(w2, xbase + 64);
+            mac_plane!(w3, xbase + 96);
+        }
+        off += 32;
+    }
+
+    let bias = if Q3 {
+        LLOYD_Q3_U8_BIAS
+    } else {
+        PROG_BASE2_U8_BIAS
+    };
+    let mut res = [0.0f32; Q4_MAX_BATCH];
+    if NT == 1 {
+        let sum = _mm256_add_epi32(_mm256_add_epi32(a0, a1), _mm256_add_epi32(a2, a3));
+        res[t0] = ((hsum32(sum) - bias * xq.sum_x[t0]) as f32) * (sc * xq.inv_sc[t0]);
+    } else if NT == 2 {
+        res[t0] = ((hsum32(_mm256_add_epi32(a0, a2)) - bias * xq.sum_x[t0]) as f32)
+            * (sc * xq.inv_sc[t0]);
+        res[t1] = ((hsum32(_mm256_add_epi32(a1, a3)) - bias * xq.sum_x[t1]) as f32)
+            * (sc * xq.inv_sc[t1]);
+    } else {
+        res[t0] = ((hsum32(a0) - bias * xq.sum_x[t0]) as f32) * (sc * xq.inv_sc[t0]);
+        res[t1] = ((hsum32(a1) - bias * xq.sum_x[t1]) as f32) * (sc * xq.inv_sc[t1]);
+        res[t2] = ((hsum32(a2) - bias * xq.sum_x[t2]) as f32) * (sc * xq.inv_sc[t2]);
+        if NT >= 4 {
+            res[t3] = ((hsum32(a3) - bias * xq.sum_x[t3]) as f32) * (sc * xq.inv_sc[t3]);
+        }
+    }
+    res
+}
+
+// ==== AVX512-VNNI + AVX512VL EVEX-256 mirror (runtime-dispatched on Zen 4) ====
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+#[inline]
+unsafe fn dot_p23_evex_masked<const Q3: bool>(
+    b_ptr: *const u8,
+    l_ptr: *const u8,
+    sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> [f32; Q4_MAX_BATCH] {
+    match toks.len() {
+        1 => dot_p23_evex_nt::<Q3, 1>(b_ptr, l_ptr, sc, xq, toks),
+        2 => dot_p23_evex_nt::<Q3, 2>(b_ptr, l_ptr, sc, xq, toks),
+        3 => dot_p23_evex_nt::<Q3, 3>(b_ptr, l_ptr, sc, xq, toks),
+        _ => dot_p23_evex_nt::<Q3, 4>(b_ptr, l_ptr, sc, xq, toks),
+    }
+}
+
+// ==== AVX512-VNNI + AVX512VL EVEX-256 mirror (runtime-dispatched on Zen 4) ====
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+unsafe fn dot_pair_p23_evex_nt<const Q3: bool, const NT: usize>(
+    gb_ptr: *const u8,
+    gl_ptr: *const u8,
+    g_sc: f32,
+    ub_ptr: *const u8,
+    ul_ptr: *const u8,
+    u_sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> ([f32; Q4_MAX_BATCH], [f32; Q4_MAX_BATCH]) {
+    use flact_core::q23::{LLOYD_Q3_U8_BIAS, PROG_BASE2_U8_BIAS};
+    use std::arch::x86_64::*;
+
+    let lut = if Q3 {
+        _mm256_setr_epi8(
+            0, 7, 12, 16, 20, 24, 29, 36, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 7, 12, 16, 20, 24, 29, 36, 0, 0, 0, 0, 0, 0, 0, 0,
+        )
+    } else {
+        _mm256_setr_epi8(
+            0, 9, 17, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 9, 17, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        )
+    };
+    let lut_alt = if Q3 {
+        _mm256_setr_epi8(
+            0, 0, 7, 0, 12, 0, 16, 0, 20, 0, 24, 0, 29, 0, 36, 0,
+            0, 0, 7, 0, 12, 0, 16, 0, 20, 0, 24, 0, 29, 0, 36, 0,
+        )
+    } else {
+        _mm256_setr_epi8(
+            0, 0, 0, 0, 9, 0, 0, 0, 17, 0, 0, 0, 26, 0, 0, 0,
+            0, 0, 0, 0, 9, 0, 0, 0, 17, 0, 0, 0, 26, 0, 0, 0,
+        )
+    };
+    let mask3 = _mm256_set1_epi8(0x03);
+    let mask6 = _mm256_set1_epi8(0x06);
+    let mask1 = _mm256_set1_epi8(0x01);
+    let maskc = _mm256_set1_epi8(0x0C);
+    let mask2 = _mm256_set1_epi8(0x02);
+
+    let t0 = toks[0];
+    let t1 = if NT >= 2 { toks[1] } else { 0 };
+    let t2 = if NT >= 3 { toks[2] } else { 0 };
+    let t3 = if NT >= 4 { toks[3] } else { 0 };
+
+    let xp0 = xq.x_p23[t0].as_ptr();
+    let xp1 = xq.x_p23[t1].as_ptr();
+    let xp2 = xq.x_p23[t2].as_ptr();
+    let xp3 = xq.x_p23[t3].as_ptr();
+
+    let mut ga0 = _mm256_setzero_si256();
+    let mut ga1 = _mm256_setzero_si256();
+    let mut ga2 = _mm256_setzero_si256();
+    let mut ga3 = _mm256_setzero_si256();
+    let mut ua0 = _mm256_setzero_si256();
+    let mut ua1 = _mm256_setzero_si256();
+    let mut ua2 = _mm256_setzero_si256();
+    let mut ua3 = _mm256_setzero_si256();
+
+    let mut off = 0usize;
+    if NT == 1 {
+        while off < FQE_BASE2_ROW_BYTES {
+            let xbase = off * 4;
+            let x0 = _mm256_load_si256(xp0.add(xbase) as *const __m256i);
+            let x1 = _mm256_load_si256(xp0.add(xbase + 32) as *const __m256i);
+            let x2 = _mm256_load_si256(xp0.add(xbase + 64) as *const __m256i);
+            let x3 = _mm256_load_si256(xp0.add(xbase + 96) as *const __m256i);
+
+            macro_rules! feed_row_nt1 {
+                ($bp:expr, $lp:expr, $acc0:expr, $acc1:expr) => {{
+                    let b = _mm256_loadu_si256($bp.add(off) as *const __m256i);
+                    if Q3 {
+                        let r = expand_lsb16_to_32($lp.add(off >> 1));
+                        let w0 = _mm256_shuffle_epi8(
+                            lut,
+                            _mm256_or_si256(
+                                _mm256_and_si256(_mm256_add_epi8(b, b), mask6),
+                                _mm256_and_si256(r, mask1),
+                            ),
+                        );
+                        $acc0 = dpbusd_evex256($acc0, w0, x0);
+                        let w1 = _mm256_shuffle_epi8(
+                            lut_alt,
+                            _mm256_or_si256(_mm256_and_si256(b, maskc), _mm256_and_si256(r, mask2)),
+                        );
+                        $acc1 = dpbusd_evex256($acc1, w1, x1);
+                        let b_hi = _mm256_srli_epi16(b, 4);
+                        let r_hi = _mm256_srli_epi16(r, 4);
+                        let w2 = _mm256_shuffle_epi8(
+                            lut,
+                            _mm256_or_si256(
+                                _mm256_and_si256(_mm256_add_epi8(b_hi, b_hi), mask6),
+                                _mm256_and_si256(r_hi, mask1),
+                            ),
+                        );
+                        $acc0 = dpbusd_evex256($acc0, w2, x2);
+                        let w3 = _mm256_shuffle_epi8(
+                            lut_alt,
+                            _mm256_or_si256(
+                                _mm256_and_si256(b_hi, maskc),
+                                _mm256_and_si256(r_hi, mask2),
+                            ),
+                        );
+                        $acc1 = dpbusd_evex256($acc1, w3, x3);
+                    } else {
+                        let w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(b, mask3));
+                        $acc0 = dpbusd_evex256($acc0, w0, x0);
+                        let w1 = _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(b, maskc));
+                        $acc1 = dpbusd_evex256($acc1, w1, x1);
+                        let b_hi = _mm256_srli_epi16(b, 4);
+                        let w2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(b_hi, mask3));
+                        $acc0 = dpbusd_evex256($acc0, w2, x2);
+                        let w3 = _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(b_hi, maskc));
+                        $acc1 = dpbusd_evex256($acc1, w3, x3);
+                    }
+                }};
+            }
+
+            feed_row_nt1!(gb_ptr, gl_ptr, ga0, ga1);
+            feed_row_nt1!(ub_ptr, ul_ptr, ua0, ua1);
+            off += 32;
+        }
+    } else {
+        while off < FQE_BASE2_ROW_BYTES {
+            let xbase = off * 4;
+            macro_rules! feed_row_multi {
+                ($bp:expr, $lp:expr, $a0:expr, $a1:expr, $a2:expr, $a3:expr) => {{
+                    macro_rules! mac_toks {
+                        ($w:expr, $xo:expr) => {
+                            $a0 = dpbusd_evex256($a0, $w, _mm256_load_si256(xp0.add($xo) as *const __m256i));
+                            $a1 = dpbusd_evex256($a1, $w, _mm256_load_si256(xp1.add($xo) as *const __m256i));
+                            if NT >= 3 {
+                                $a2 = dpbusd_evex256($a2, $w, _mm256_load_si256(xp2.add($xo) as *const __m256i));
+                            }
+                            if NT >= 4 {
+                                $a3 = dpbusd_evex256($a3, $w, _mm256_load_si256(xp3.add($xo) as *const __m256i));
+                            }
+                        };
+                    }
+                    let b = _mm256_loadu_si256($bp.add(off) as *const __m256i);
+                    if Q3 {
+                        let r = expand_lsb16_to_32($lp.add(off >> 1));
+                        let w0 = _mm256_shuffle_epi8(
+                            lut,
+                            _mm256_or_si256(
+                                _mm256_and_si256(_mm256_add_epi8(b, b), mask6),
+                                _mm256_and_si256(r, mask1),
+                            ),
+                        );
+                        mac_toks!(w0, xbase);
+                        let w1 = _mm256_shuffle_epi8(
+                            lut_alt,
+                            _mm256_or_si256(_mm256_and_si256(b, maskc), _mm256_and_si256(r, mask2)),
+                        );
+                        mac_toks!(w1, xbase + 32);
+                        let b_hi = _mm256_srli_epi16(b, 4);
+                        let r_hi = _mm256_srli_epi16(r, 4);
+                        let w2 = _mm256_shuffle_epi8(
+                            lut,
+                            _mm256_or_si256(
+                                _mm256_and_si256(_mm256_add_epi8(b_hi, b_hi), mask6),
+                                _mm256_and_si256(r_hi, mask1),
+                            ),
+                        );
+                        mac_toks!(w2, xbase + 64);
+                        let w3 = _mm256_shuffle_epi8(
+                            lut_alt,
+                            _mm256_or_si256(
+                                _mm256_and_si256(b_hi, maskc),
+                                _mm256_and_si256(r_hi, mask2),
+                            ),
+                        );
+                        mac_toks!(w3, xbase + 96);
+                    } else {
+                        let w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(b, mask3));
+                        mac_toks!(w0, xbase);
+                        let w1 = _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(b, maskc));
+                        mac_toks!(w1, xbase + 32);
+                        let b_hi = _mm256_srli_epi16(b, 4);
+                        let w2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(b_hi, mask3));
+                        mac_toks!(w2, xbase + 64);
+                        let w3 = _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(b_hi, maskc));
+                        mac_toks!(w3, xbase + 96);
+                    }
+                }};
+            }
+
+            feed_row_multi!(gb_ptr, gl_ptr, ga0, ga1, ga2, ga3);
+            feed_row_multi!(ub_ptr, ul_ptr, ua0, ua1, ua2, ua3);
+            off += 32;
+        }
+    }
+
+    let bias = if Q3 {
+        LLOYD_Q3_U8_BIAS
+    } else {
+        PROG_BASE2_U8_BIAS
+    };
+    let mut gres = [0.0f32; Q4_MAX_BATCH];
+    let mut ures = [0.0f32; Q4_MAX_BATCH];
+    if NT == 1 {
+        let bx = bias * xq.sum_x[t0];
+        let gs = _mm256_add_epi32(ga0, ga1);
+        let us = _mm256_add_epi32(ua0, ua1);
+        gres[t0] = ((hsum32(gs) - bx) as f32) * (g_sc * xq.inv_sc[t0]);
+        ures[t0] = ((hsum32(us) - bx) as f32) * (u_sc * xq.inv_sc[t0]);
+    } else {
+        let bx0 = bias * xq.sum_x[t0];
+        let bx1 = bias * xq.sum_x[t1];
+        gres[t0] = ((hsum32(ga0) - bx0) as f32) * (g_sc * xq.inv_sc[t0]);
+        ures[t0] = ((hsum32(ua0) - bx0) as f32) * (u_sc * xq.inv_sc[t0]);
+        gres[t1] = ((hsum32(ga1) - bx1) as f32) * (g_sc * xq.inv_sc[t1]);
+        ures[t1] = ((hsum32(ua1) - bx1) as f32) * (u_sc * xq.inv_sc[t1]);
+        if NT >= 3 {
+            let bx2 = bias * xq.sum_x[t2];
+            gres[t2] = ((hsum32(ga2) - bx2) as f32) * (g_sc * xq.inv_sc[t2]);
+            ures[t2] = ((hsum32(ua2) - bx2) as f32) * (u_sc * xq.inv_sc[t2]);
+        }
+        if NT >= 4 {
+            let bx3 = bias * xq.sum_x[t3];
+            gres[t3] = ((hsum32(ga3) - bx3) as f32) * (g_sc * xq.inv_sc[t3]);
+            ures[t3] = ((hsum32(ua3) - bx3) as f32) * (u_sc * xq.inv_sc[t3]);
+        }
+    }
+    (gres, ures)
+}
+
+// ==== AVX512-VNNI + AVX512VL EVEX-256 mirror (runtime-dispatched on Zen 4) ====
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+unsafe fn dot_q4_evex_nt<const NT: usize>(
+    p: *const u8,
+    sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> [f32; Q4_MAX_BATCH] {
+    use flact_core::q4::LLOYD_Q4_U8_BIAS;
+    use std::arch::x86_64::*;
+
+    let lut16 = _mm256_setr_epi8(
+        0, 6, 10, 13, 16, 19, 22, 25, 29, 32, 35, 38, 41, 44, 48, 54,
+        0, 6, 10, 13, 16, 19, 22, 25, 29, 32, 35, 38, 41, 44, 48, 54,
+    );
+    let maskf = _mm256_set1_epi8(0x0F);
+
+    let t0 = toks[0];
+    let t1 = if NT >= 2 { toks[1] } else { 0 };
+    let t2 = if NT >= 3 { toks[2] } else { 0 };
+    let t3 = if NT >= 4 { toks[3] } else { 0 };
+
+    let xp0 = xq.x_q4[t0].as_ptr();
+    let xp1 = xq.x_q4[t1].as_ptr();
+    let xp2 = xq.x_q4[t2].as_ptr();
+    let xp3 = xq.x_q4[t3].as_ptr();
+
+    let mut a0 = _mm256_setzero_si256();
+    let mut a1 = _mm256_setzero_si256();
+    let mut a2 = _mm256_setzero_si256();
+    let mut a3 = _mm256_setzero_si256();
+
+    let mut off = 0usize;
+    while off < FQE_Q4_ROW_BYTES {
+        let raw = _mm256_loadu_si256(p.add(off) as *const __m256i);
+        let w0 = _mm256_shuffle_epi8(lut16, _mm256_and_si256(raw, maskf));
+        let w1 = _mm256_shuffle_epi8(lut16, _mm256_and_si256(_mm256_srli_epi16(raw, 4), maskf));
+        let xbase = off * 2;
+        if NT == 1 {
+            a0 = dpbusd_evex256(a0, w0, _mm256_load_si256(xp0.add(xbase) as *const __m256i));
+            a1 = dpbusd_evex256(a1, w1, _mm256_load_si256(xp0.add(xbase + 32) as *const __m256i));
+        } else if NT == 2 {
+            a0 = dpbusd_evex256(a0, w0, _mm256_load_si256(xp0.add(xbase) as *const __m256i));
+            a1 = dpbusd_evex256(a1, w0, _mm256_load_si256(xp1.add(xbase) as *const __m256i));
+            a2 = dpbusd_evex256(a2, w1, _mm256_load_si256(xp0.add(xbase + 32) as *const __m256i));
+            a3 = dpbusd_evex256(a3, w1, _mm256_load_si256(xp1.add(xbase + 32) as *const __m256i));
+        } else {
+            a0 = dpbusd_evex256(a0, w0, _mm256_load_si256(xp0.add(xbase) as *const __m256i));
+            a1 = dpbusd_evex256(a1, w0, _mm256_load_si256(xp1.add(xbase) as *const __m256i));
+            a2 = dpbusd_evex256(a2, w0, _mm256_load_si256(xp2.add(xbase) as *const __m256i));
+            if NT >= 4 {
+                a3 = dpbusd_evex256(a3, w0, _mm256_load_si256(xp3.add(xbase) as *const __m256i));
+            }
+            a0 = dpbusd_evex256(a0, w1, _mm256_load_si256(xp0.add(xbase + 32) as *const __m256i));
+            a1 = dpbusd_evex256(a1, w1, _mm256_load_si256(xp1.add(xbase + 32) as *const __m256i));
+            a2 = dpbusd_evex256(a2, w1, _mm256_load_si256(xp2.add(xbase + 32) as *const __m256i));
+            if NT >= 4 {
+                a3 = dpbusd_evex256(a3, w1, _mm256_load_si256(xp3.add(xbase + 32) as *const __m256i));
+            }
+        }
+        off += 32;
+    }
+
+    let mut res = [0.0f32; Q4_MAX_BATCH];
+    if NT == 1 {
+        res[t0] = ((hsum32(_mm256_add_epi32(a0, a1)) - LLOYD_Q4_U8_BIAS * xq.sum_x[t0]) as f32)
+            * (sc * xq.inv_sc[t0]);
+    } else if NT == 2 {
+        res[t0] = ((hsum32(_mm256_add_epi32(a0, a2)) - LLOYD_Q4_U8_BIAS * xq.sum_x[t0]) as f32)
+            * (sc * xq.inv_sc[t0]);
+        res[t1] = ((hsum32(_mm256_add_epi32(a1, a3)) - LLOYD_Q4_U8_BIAS * xq.sum_x[t1]) as f32)
+            * (sc * xq.inv_sc[t1]);
+    } else {
+        res[t0] = ((hsum32(a0) - LLOYD_Q4_U8_BIAS * xq.sum_x[t0]) as f32) * (sc * xq.inv_sc[t0]);
+        res[t1] = ((hsum32(a1) - LLOYD_Q4_U8_BIAS * xq.sum_x[t1]) as f32) * (sc * xq.inv_sc[t1]);
+        res[t2] = ((hsum32(a2) - LLOYD_Q4_U8_BIAS * xq.sum_x[t2]) as f32) * (sc * xq.inv_sc[t2]);
+        if NT >= 4 {
+            res[t3] =
+                ((hsum32(a3) - LLOYD_Q4_U8_BIAS * xq.sum_x[t3]) as f32) * (sc * xq.inv_sc[t3]);
+        }
+    }
+    res
+}
+
+// ==== AVX512-VNNI + AVX512VL EVEX-256 mirror (runtime-dispatched on Zen 4) ====
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+#[inline]
+unsafe fn dot_q4_evex_masked(
+    p: *const u8,
+    sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> [f32; Q4_MAX_BATCH] {
+    match toks.len() {
+        1 => dot_q4_evex_nt::<1>(p, sc, xq, toks),
+        2 => dot_q4_evex_nt::<2>(p, sc, xq, toks),
+        3 => dot_q4_evex_nt::<3>(p, sc, xq, toks),
+        _ => dot_q4_evex_nt::<4>(p, sc, xq, toks),
+    }
+}
+
+// ==== AVX512-VNNI + AVX512VL EVEX-256 mirror (runtime-dispatched on Zen 4) ====
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+unsafe fn dot_pair_q4_evex_nt<const NT: usize>(
+    gp: *const u8,
+    g_sc: f32,
+    up: *const u8,
+    u_sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> ([f32; Q4_MAX_BATCH], [f32; Q4_MAX_BATCH]) {
+    use flact_core::q4::LLOYD_Q4_U8_BIAS;
+    use std::arch::x86_64::*;
+
+    let lut16 = _mm256_setr_epi8(
+        0, 6, 10, 13, 16, 19, 22, 25, 29, 32, 35, 38, 41, 44, 48, 54,
+        0, 6, 10, 13, 16, 19, 22, 25, 29, 32, 35, 38, 41, 44, 48, 54,
+    );
+    let maskf = _mm256_set1_epi8(0x0F);
+
+    let t0 = toks[0];
+    let t1 = if NT >= 2 { toks[1] } else { 0 };
+    let t2 = if NT >= 3 { toks[2] } else { 0 };
+    let t3 = if NT >= 4 { toks[3] } else { 0 };
+
+    let xp0 = xq.x_q4[t0].as_ptr();
+    let xp1 = xq.x_q4[t1].as_ptr();
+    let xp2 = xq.x_q4[t2].as_ptr();
+    let xp3 = xq.x_q4[t3].as_ptr();
+
+    let mut ga0 = _mm256_setzero_si256();
+    let mut ga1 = _mm256_setzero_si256();
+    let mut ga2 = _mm256_setzero_si256();
+    let mut ga3 = _mm256_setzero_si256();
+    let mut ua0 = _mm256_setzero_si256();
+    let mut ua1 = _mm256_setzero_si256();
+    let mut ua2 = _mm256_setzero_si256();
+    let mut ua3 = _mm256_setzero_si256();
+
+    let mut off = 0usize;
+    if NT == 1 {
+        while off < FQE_Q4_ROW_BYTES {
+            let xbase = off * 2;
+            let x0 = _mm256_load_si256(xp0.add(xbase) as *const __m256i);
+            let x1 = _mm256_load_si256(xp0.add(xbase + 32) as *const __m256i);
+
+            let rg = _mm256_loadu_si256(gp.add(off) as *const __m256i);
+            ga0 = dpbusd_evex256(ga0, _mm256_shuffle_epi8(lut16, _mm256_and_si256(rg, maskf)), x0);
+            ga1 = dpbusd_evex256(
+                ga1,
+                _mm256_shuffle_epi8(lut16, _mm256_and_si256(_mm256_srli_epi16(rg, 4), maskf)),
+                x1,
+            );
+
+            let ru = _mm256_loadu_si256(up.add(off) as *const __m256i);
+            ua0 = dpbusd_evex256(ua0, _mm256_shuffle_epi8(lut16, _mm256_and_si256(ru, maskf)), x0);
+            ua1 = dpbusd_evex256(
+                ua1,
+                _mm256_shuffle_epi8(lut16, _mm256_and_si256(_mm256_srli_epi16(ru, 4), maskf)),
+                x1,
+            );
+            off += 32;
+        }
+    } else {
+        while off < FQE_Q4_ROW_BYTES {
+            let xbase = off * 2;
+            macro_rules! feed_q4 {
+                ($ptr:expr, $a0:expr, $a1:expr, $a2:expr, $a3:expr) => {{
+                    let raw = _mm256_loadu_si256($ptr.add(off) as *const __m256i);
+                    let w0 = _mm256_shuffle_epi8(lut16, _mm256_and_si256(raw, maskf));
+                    let w1 = _mm256_shuffle_epi8(
+                        lut16,
+                        _mm256_and_si256(_mm256_srli_epi16(raw, 4), maskf),
+                    );
+                    $a0 = dpbusd_evex256($a0, w0, _mm256_load_si256(xp0.add(xbase) as *const __m256i));
+                    $a1 = dpbusd_evex256($a1, w0, _mm256_load_si256(xp1.add(xbase) as *const __m256i));
+                    if NT >= 3 {
+                        $a2 = dpbusd_evex256($a2, w0, _mm256_load_si256(xp2.add(xbase) as *const __m256i));
+                    }
+                    if NT >= 4 {
+                        $a3 = dpbusd_evex256($a3, w0, _mm256_load_si256(xp3.add(xbase) as *const __m256i));
+                    }
+                    $a0 = dpbusd_evex256($a0, w1, _mm256_load_si256(xp0.add(xbase + 32) as *const __m256i));
+                    $a1 = dpbusd_evex256($a1, w1, _mm256_load_si256(xp1.add(xbase + 32) as *const __m256i));
+                    if NT >= 3 {
+                        $a2 = dpbusd_evex256($a2, w1, _mm256_load_si256(xp2.add(xbase + 32) as *const __m256i));
+                    }
+                    if NT >= 4 {
+                        $a3 = dpbusd_evex256($a3, w1, _mm256_load_si256(xp3.add(xbase + 32) as *const __m256i));
+                    }
+                }};
+            }
+            feed_q4!(gp, ga0, ga1, ga2, ga3);
+            feed_q4!(up, ua0, ua1, ua2, ua3);
+            off += 32;
+        }
+    }
+
+    let mut gres = [0.0f32; Q4_MAX_BATCH];
+    let mut ures = [0.0f32; Q4_MAX_BATCH];
+    if NT == 1 {
+        let bx = LLOYD_Q4_U8_BIAS * xq.sum_x[t0];
+        gres[t0] = ((hsum32(_mm256_add_epi32(ga0, ga1)) - bx) as f32) * (g_sc * xq.inv_sc[t0]);
+        ures[t0] = ((hsum32(_mm256_add_epi32(ua0, ua1)) - bx) as f32) * (u_sc * xq.inv_sc[t0]);
+    } else {
+        let bx0 = LLOYD_Q4_U8_BIAS * xq.sum_x[t0];
+        let bx1 = LLOYD_Q4_U8_BIAS * xq.sum_x[t1];
+        gres[t0] = ((hsum32(ga0) - bx0) as f32) * (g_sc * xq.inv_sc[t0]);
+        ures[t0] = ((hsum32(ua0) - bx0) as f32) * (u_sc * xq.inv_sc[t0]);
+        gres[t1] = ((hsum32(ga1) - bx1) as f32) * (g_sc * xq.inv_sc[t1]);
+        ures[t1] = ((hsum32(ua1) - bx1) as f32) * (u_sc * xq.inv_sc[t1]);
+        if NT >= 3 {
+            let bx2 = LLOYD_Q4_U8_BIAS * xq.sum_x[t2];
+            gres[t2] = ((hsum32(ga2) - bx2) as f32) * (g_sc * xq.inv_sc[t2]);
+            ures[t2] = ((hsum32(ua2) - bx2) as f32) * (u_sc * xq.inv_sc[t2]);
+        }
+        if NT >= 4 {
+            let bx3 = LLOYD_Q4_U8_BIAS * xq.sum_x[t3];
+            gres[t3] = ((hsum32(ga3) - bx3) as f32) * (g_sc * xq.inv_sc[t3]);
+            ures[t3] = ((hsum32(ua3) - bx3) as f32) * (u_sc * xq.inv_sc[t3]);
+        }
+    }
+    (gres, ures)
+}
+
+// ==== AVX512-VNNI + AVX512VL EVEX-256 mirror (runtime-dispatched on Zen 4) ====
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+unsafe fn run_dense_chunk_evex_nt<const NT: usize>(
+    view: Qwen4ColdExpertView<'_>,
+    weights: [f32; Q4_MAX_BATCH],
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+    j0: usize,
+    j1: usize,
+    swiglu_limit: Option<f32>,
+    local_p23: *mut f32,
+    local_q4: *mut f32,
+) {
+    let pf = prefetch_dist();
+    match view {
+        Qwen4ColdExpertView::Q3(b2, l1) => {
+            if NT == 1 {
+                let t0 = toks[0];
+                let w0 = weights[t0];
+                let y0_ptr = local_p23.add(t0 * Q4_HIDDEN);
+                let mut j = j0;
+                while j + 1 < j1 {
+                    if pf > 0 && j + 1 + pf < j1 {
+                        let jp = j + 1 + pf;
+                        prefetch_range_128(
+                            Qwen4ColdExpertView::base2_gate_row(b2, jp).as_ptr(),
+                            FQE_BASE2_ROW_BYTES,
+                        );
+                        prefetch_range_128(
+                            Qwen4ColdExpertView::lsb1_gate_row(l1, jp).as_ptr(),
+                            FQE_LSB1_ROW_BYTES,
+                        );
+                        let (ub_p, _) = Qwen4ColdExpertView::base2_neuron(b2, jp);
+                        let (ul_p, _) = Qwen4ColdExpertView::lsb1_neuron(l1, jp);
+                        prefetch_range_128(ub_p.as_ptr(), FQE_BASE2_NEURON_STRIDE);
+                        prefetch_range_128(ul_p.as_ptr(), FQE_LSB1_NEURON_STRIDE);
+                    }
+                    let gb0 = Qwen4ColdExpertView::base2_gate_row(b2, j);
+                    let gl0 = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
+                    let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                    let (ul0, dl0) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
+                    let (gv0, uv0) = dot_pair_p23_evex_nt::<true, 1>(
+                        gb0.as_ptr(),
+                        gl0.as_ptr(),
+                        view.gate_scale_at(j),
+                        ub0.as_ptr(),
+                        ul0.as_ptr(),
+                        view.up_scale_at(j),
+                        xq,
+                        toks,
+                    );
+                    let c0 = silu_maybe_clamped(gv0[t0], swiglu_limit)
+                        * uv0[t0]
+                        * view.dn_scale_at(j)
+                        * w0;
+
+                    let j2 = j + 1;
+                    let gb1 = Qwen4ColdExpertView::base2_gate_row(b2, j2);
+                    let gl1 = Qwen4ColdExpertView::lsb1_gate_row(l1, j2);
+                    let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
+                    let (ul1, dl1) = Qwen4ColdExpertView::lsb1_neuron(l1, j2);
+                    let (gv1, uv1) = dot_pair_p23_evex_nt::<true, 1>(
+                        gb1.as_ptr(),
+                        gl1.as_ptr(),
+                        view.gate_scale_at(j2),
+                        ub1.as_ptr(),
+                        ul1.as_ptr(),
+                        view.up_scale_at(j2),
+                        xq,
+                        toks,
+                    );
+                    let c1 = silu_maybe_clamped(gv1[t0], swiglu_limit)
+                        * uv1[t0]
+                        * view.dn_scale_at(j2)
+                        * w0;
+
+                    axpy_p23_f32_two_nt1::<true>(
+                        db0.as_ptr(),
+                        dl0.as_ptr(),
+                        c0,
+                        db1.as_ptr(),
+                        dl1.as_ptr(),
+                        c1,
+                        y0_ptr,
+                    );
+                    j += 2;
+                }
+                if j < j1 {
+                    let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
+                    let gl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
+                    let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                    let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
+                    let (gvals, uvals) = dot_pair_p23_evex_nt::<true, 1>(
+                        gb.as_ptr(),
+                        gl.as_ptr(),
+                        view.gate_scale_at(j),
+                        ub.as_ptr(),
+                        ul.as_ptr(),
+                        view.up_scale_at(j),
+                        xq,
+                        toks,
+                    );
+                    let mut coeffs = [0.0f32; Q4_MAX_BATCH];
+                    coeffs[t0] = silu_maybe_clamped(gvals[t0], swiglu_limit)
+                        * uvals[t0]
+                        * view.dn_scale_at(j)
+                        * w0;
+                    axpy_p23_f32_one_nt::<true, 1>(db.as_ptr(), dl.as_ptr(), coeffs, toks, local_p23);
+                }
+            } else {
+                for j in j0..j1 {
+                    if pf > 0 && j + pf < j1 {
+                        let jp = j + pf;
+                        prefetch_range_128(
+                            Qwen4ColdExpertView::base2_gate_row(b2, jp).as_ptr(),
+                            FQE_BASE2_ROW_BYTES,
+                        );
+                        prefetch_range_128(
+                            Qwen4ColdExpertView::lsb1_gate_row(l1, jp).as_ptr(),
+                            FQE_LSB1_ROW_BYTES,
+                        );
+                        let (ub_p, _) = Qwen4ColdExpertView::base2_neuron(b2, jp);
+                        let (ul_p, _) = Qwen4ColdExpertView::lsb1_neuron(l1, jp);
+                        prefetch_range_128(ub_p.as_ptr(), FQE_BASE2_NEURON_STRIDE);
+                        prefetch_range_128(ul_p.as_ptr(), FQE_LSB1_NEURON_STRIDE);
+                    }
+                    let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
+                    let gl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
+                    let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                    let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
+                    let g_sc = view.gate_scale_at(j);
+                    let u_sc = view.up_scale_at(j);
+                    let dn_sc = view.dn_scale_at(j);
+                    let (gvals, uvals) = dot_pair_p23_evex_nt::<true, NT>(
+                        gb.as_ptr(),
+                        gl.as_ptr(),
+                        g_sc,
+                        ub.as_ptr(),
+                        ul.as_ptr(),
+                        u_sc,
+                        xq,
+                        toks,
+                    );
+                    let mut coeffs = [0.0f32; Q4_MAX_BATCH];
+                    for &t in toks {
+                        let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
+                        coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                    }
+                    axpy_p23_f32_one_nt::<true, NT>(
+                        db.as_ptr(),
+                        dl.as_ptr(),
+                        coeffs,
+                        toks,
+                        local_p23,
+                    );
+                }
+            }
+        }
+        Qwen4ColdExpertView::Q2(b2) => {
+            if NT == 1 {
+                let t0 = toks[0];
+                let w0 = weights[t0];
+                let y0_ptr = local_p23.add(t0 * Q4_HIDDEN);
+                let mut j = j0;
+                while j + 1 < j1 {
+                    if pf > 0 && j + 1 + pf < j1 {
+                        let jp = j + 1 + pf;
+                        prefetch_range_128(
+                            Qwen4ColdExpertView::base2_gate_row(b2, jp).as_ptr(),
+                            FQE_BASE2_ROW_BYTES,
+                        );
+                        let (ub_p, _) = Qwen4ColdExpertView::base2_neuron(b2, jp);
+                        prefetch_range_128(ub_p.as_ptr(), FQE_BASE2_NEURON_STRIDE);
+                    }
+                    let gb0 = Qwen4ColdExpertView::base2_gate_row(b2, j);
+                    let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                    let (gv0, uv0) = dot_pair_p23_evex_nt::<false, 1>(
+                        gb0.as_ptr(),
+                        std::ptr::null(),
+                        view.gate_scale_at(j),
+                        ub0.as_ptr(),
+                        std::ptr::null(),
+                        view.up_scale_at(j),
+                        xq,
+                        toks,
+                    );
+                    let c0 = silu_maybe_clamped(gv0[t0], swiglu_limit)
+                        * uv0[t0]
+                        * view.dn_scale_at(j)
+                        * w0;
+
+                    let j2 = j + 1;
+                    let gb1 = Qwen4ColdExpertView::base2_gate_row(b2, j2);
+                    let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
+                    let (gv1, uv1) = dot_pair_p23_evex_nt::<false, 1>(
+                        gb1.as_ptr(),
+                        std::ptr::null(),
+                        view.gate_scale_at(j2),
+                        ub1.as_ptr(),
+                        std::ptr::null(),
+                        view.up_scale_at(j2),
+                        xq,
+                        toks,
+                    );
+                    let c1 = silu_maybe_clamped(gv1[t0], swiglu_limit)
+                        * uv1[t0]
+                        * view.dn_scale_at(j2)
+                        * w0;
+
+                    axpy_p23_f32_two_nt1::<false>(
+                        db0.as_ptr(),
+                        std::ptr::null(),
+                        c0,
+                        db1.as_ptr(),
+                        std::ptr::null(),
+                        c1,
+                        y0_ptr,
+                    );
+                    j += 2;
+                }
+                if j < j1 {
+                    let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
+                    let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                    let (gvals, uvals) = dot_pair_p23_evex_nt::<false, 1>(
+                        gb.as_ptr(),
+                        std::ptr::null(),
+                        view.gate_scale_at(j),
+                        ub.as_ptr(),
+                        std::ptr::null(),
+                        view.up_scale_at(j),
+                        xq,
+                        toks,
+                    );
+                    let mut coeffs = [0.0f32; Q4_MAX_BATCH];
+                    coeffs[t0] = silu_maybe_clamped(gvals[t0], swiglu_limit)
+                        * uvals[t0]
+                        * view.dn_scale_at(j)
+                        * w0;
+                    axpy_p23_f32_one_nt::<false, 1>(
+                        db.as_ptr(),
+                        std::ptr::null(),
+                        coeffs,
+                        toks,
+                        local_p23,
+                    );
+                }
+            } else {
+                for j in j0..j1 {
+                    if pf > 0 && j + pf < j1 {
+                        let jp = j + pf;
+                        prefetch_range_128(
+                            Qwen4ColdExpertView::base2_gate_row(b2, jp).as_ptr(),
+                            FQE_BASE2_ROW_BYTES,
+                        );
+                        let (ub_p, _) = Qwen4ColdExpertView::base2_neuron(b2, jp);
+                        prefetch_range_128(ub_p.as_ptr(), FQE_BASE2_NEURON_STRIDE);
+                    }
+                    let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
+                    let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                    let g_sc = view.gate_scale_at(j);
+                    let u_sc = view.up_scale_at(j);
+                    let dn_sc = view.dn_scale_at(j);
+                    let (gvals, uvals) = dot_pair_p23_evex_nt::<false, NT>(
+                        gb.as_ptr(),
+                        std::ptr::null(),
+                        g_sc,
+                        ub.as_ptr(),
+                        std::ptr::null(),
+                        u_sc,
+                        xq,
+                        toks,
+                    );
+                    let mut coeffs = [0.0f32; Q4_MAX_BATCH];
+                    for &t in toks {
+                        let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
+                        coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                    }
+                    axpy_p23_f32_one_nt::<false, NT>(
+                        db.as_ptr(),
+                        std::ptr::null(),
+                        coeffs,
+                        toks,
+                        local_p23,
+                    );
+                }
+            }
+        }
+        Qwen4ColdExpertView::Q4(q4) => {
+            for j in j0..j1 {
+                if pf > 0 && j + pf < j1 {
+                    let jp = j + pf;
+                    prefetch_range_128(
+                        Qwen4ColdExpertView::q4_gate_row(q4, jp).as_ptr(),
+                        FQE_Q4_ROW_BYTES,
+                    );
+                    let (uq_p, _) = Qwen4ColdExpertView::q4_neuron(q4, jp);
+                    prefetch_range_128(uq_p.as_ptr(), FQE_Q4_NEURON_STRIDE);
+                }
+                let gq = Qwen4ColdExpertView::q4_gate_row(q4, j);
+                let (uq, dq) = Qwen4ColdExpertView::q4_neuron(q4, j);
+                let g_sc = view.gate_scale_at(j);
+                let u_sc = view.up_scale_at(j);
+                let dn_sc = view.dn_scale_at(j);
+                let (gvals, uvals) = dot_pair_q4_evex_nt::<NT>(
+                    gq.as_ptr(),
+                    g_sc,
+                    uq.as_ptr(),
+                    u_sc,
+                    xq,
+                    toks,
+                );
+                let mut coeffs = [0.0f32; Q4_MAX_BATCH];
+                for &t in toks {
+                    let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
+                    coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                }
+                axpy_q4_f32_one_nt::<NT>(dq.as_ptr(), coeffs, toks, local_q4);
             }
         }
     }
@@ -4137,4 +5188,67 @@ mod tests {
             println!("[ISOLATED Stage 3 AVX2 12T B=4]: {:5.2} us/layer", us_s3);
         }
     }
+    #[test]
+    fn evex256_matches_scalar_reference_and_vex() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Synthetic activations / weights; verifies bit-level equivalence of the
+            // AVX512-VNNI+VL EVEX-256 path against the scalar reference and original VEX AVX-VNNI path.
+            let mut xq = Qwen4QuantInputBatch::default();
+            xq.batch = Q4_MAX_BATCH;
+            let mut seed: u64 = 0x1234_5678_9abc_def0;
+            let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+            for t in 0..Q4_MAX_BATCH {
+                let mut sum = 0i32;
+                for i in 0..Q4_HIDDEN {
+                    let v = (next() >> 24) as i8;
+                    xq.x_p23[t][i] = v;
+                    sum += v as i32;
+                }
+                xq.sum_x[t] = sum;
+                xq.inv_sc[t] = 0.0123f32 * (t as f32 + 1.0);
+            }
+            let mut b2 = vec![0u8; FQE_BASE2_ROW_BYTES];
+            let mut l1 = vec![0u8; FQE_BASE2_ROW_BYTES / 2];
+            for i in 0..b2.len() { b2[i] = (next() >> 32) as u8; }
+            for i in 0..l1.len() { l1[i] = (next() >> 40) as u8; }
+            let sc = 0.0031f32;
+            let toks_all: &[&[usize]] = &[&[0], &[0, 1], &[0, 1, 2], &[0, 1, 2, 3]];
+            for &q3 in &[false, true] {
+                for toks in toks_all {
+                    let r_scalar = if q3 {
+                        dot_p23_scalar_masked::<true>(&b2, Some(&l1), sc, &xq, toks)
+                    } else {
+                        dot_p23_scalar_masked::<false>(&b2, None, sc, &xq, toks)
+                    };
+                    let mut r_vex: Option<[f32; Q4_MAX_BATCH]> = None;
+                    if has_avx_vnni() {
+                        let rv = unsafe {
+                            if q3 { dot_p23_vnni_masked::<true>(b2.as_ptr(), l1.as_ptr(), sc, &xq, toks) }
+                            else { dot_p23_vnni_masked::<false>(b2.as_ptr(), std::ptr::null(), sc, &xq, toks) }
+                        };
+                        for &t in *toks {
+                            let tol = 2e-4 * (1.0 + r_scalar[t].abs());
+                            assert!((r_scalar[t] - rv[t]).abs() <= tol, "VEX mismatch q3={q3} t={t}: scalar={} vex={}", r_scalar[t], rv[t]);
+                        }
+                        r_vex = Some(rv);
+                    }
+                    if has_avx512_vnni() {
+                        let r_evex = unsafe {
+                            if q3 { dot_p23_evex_masked::<true>(b2.as_ptr(), l1.as_ptr(), sc, &xq, toks) }
+                            else { dot_p23_evex_masked::<false>(b2.as_ptr(), std::ptr::null(), sc, &xq, toks) }
+                        };
+                        for &t in *toks {
+                            let tol = 2e-4 * (1.0 + r_scalar[t].abs());
+                            assert!((r_scalar[t] - r_evex[t]).abs() <= tol, "EVEX mismatch q3={q3} t={t}: scalar={} evex={}", r_scalar[t], r_evex[t]);
+                            if let Some(rv) = r_vex {
+                                assert!((rv[t] - r_evex[t]).abs() <= 1e-6, "EVEX!=VEX q3={q3} t={t}: vex={} evex={}", rv[t], r_evex[t]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 }
