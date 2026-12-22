@@ -83,7 +83,36 @@ curl -s http://127.0.0.1:18085/v1/chat/completions \
   }'
 ```
 
-## 5. Run the Built-In Benchmark Suite
+## 5. CPU Cold-Expert Backends
+
+Cold MoE experts run on the host CPU. The backend is chosen once per top-level call and is
+validated against real CPUID flags before worker threads start:
+
+| Backend | Required ISA | Gate/up dot | Down projection | Stage 3 reduce/unpermute | Selection |
+|---|---|---|---|---|---|
+| `scalar` | any | scalar | scalar | scalar | fallback (also non-x86_64) |
+| `vex256` | AVX2 + FMA + AVX-VNNI | 256-bit VEX `vpdpbusd` | 8 × f32 AVX2 FMA | AVX2 | automatic fallback |
+| `evex256` | AVX2 + FMA + AVX512F + AVX512VL + AVX512-VNNI | 256-bit EVEX `vpdpbusd` | 8 × f32 AVX2 FMA | AVX2 | **preferred by `auto`** |
+| `evex512` | AVX2 + FMA + AVX512F + AVX512BW + AVX512-VNNI (no VL) | 512-bit ZMM `vpdpbusd` | 16 × f32 ZMM FMA | 16 × f32 ZMM | **explicit opt-in only** |
+
+`auto` (the default; unset, empty or `auto`) always chooses the first available of
+`evex256 -> vex256 -> scalar`, even on CPUs that support AVX-512. The 512-bit path is never
+auto-selected: request it with `FLACT_CPU_BACKEND=evex512` or
+`CpuColdBackend::Evex512`. Other accepted values are `scalar`, `vex256`, `evex256` (plus
+existing aliases such as `vex`, `avx-vnni`, `evex`, `avx512-vnni`, `avx512vnni`, and
+`evex-512`). Unsupported forced values fail with the missing feature list before kernels run.
+
+Activation preparation (`Qwen4QuantInputBatch`) remains AVX2-accelerated (scalar fallback on
+other CPUs); weights stay zero-copy in the `.fqe` layout. To exercise a specific path in tests:
+
+```bash
+FLACT_CPU_BACKEND=evex512 cargo test --locked -p flact-qwen4 --lib
+# Optional emulator check for a CPU with AVX-512 (e.g. Intel SDE):
+FLACT_CPU_BACKEND=evex512 sde64 -spr -- <flact_qwen4_test_binary> \
+  cpu_cold::tests::cold_backend_compact_workload_control --exact --nocapture
+```
+
+## 6. Run the Built-In Benchmark Suite
 
 ```bash
 flact-qwen4-bench \

@@ -1,12 +1,24 @@
-//! High-Speed VEX AVX-VNNI (`{vex} vpdpbusd`) + Portable Scalar Cold-RAM MoE Engine
-//! specifically sized for `Qwen4-35B-A3B` (`H = 2048, I = 512, E = 256, Top-8`).
+//! Cold-RAM MoE engine for `Qwen4-35B-A3B` (`H = 2048, I = 512, E = 256, Top-8`).
 //!
-//! Designed for `~1` cold RAM expert/layer (`<= 25 µs/expert` on 14T DDR5-5200):
+//! Backends are selected once at the top of each public call:
+//! - `Scalar`: portable fallback (always available; non-x86_64 uses this path).
+//! - `Vex256`: 256-bit VEX AVX-VNNI (`AVX2 + FMA + AVX-VNNI`, forced VEX encoding).
+//! - `Evex256`: 256-bit EVEX AVX512-VNNI (`AVX2 + FMA + AVX512F + AVX512VL + AVX512-VNNI`,
+//!   independent of VEX AVX-VNNI, so Zen 4 works without `avxvnni`).
+//! - `Evex512`: explicit opt-in 512-bit path (`AVX2 + FMA + AVX512F + AVX512BW +
+//!   AVX512-VNNI`; no VL needed). Selected only via `FLACT_CPU_BACKEND=evex512` or the Rust API;
+//!   `auto` always prefers `Evex256 -> Vex256 -> Scalar` even on full AVX-512 CPUs.
+//!
+//! Widths per backend:
+//! - `Evex512`: gate/up dot = ZMM `vpdpbusd` (64 B/instr), down = 16 × f32 ZMM FMA,
+//!   Stage 3 = 16 × f32 ZMM reduction and full-crossbar canonical unpermute.
+//! - `Vex256`/`Evex256`: YMM dot/down and AVX2 Stage 3.
+//! - Canonical input preparation (`permute_canon_to_p23_and_sum_avx2` /
+//!   `permute_canon_to_q4_avx2`) remains AVX2 (with scalar fallback); weights stay zero-copy.
+//!
+//! Other properties:
 //! - Zero-copy `.fqe` slice views (`Q2`: `794,624 B`, `Q3`: `794,624 + 401,408 B`, `Q4`: `1,581,056 B`)
 //! - 64B-aligned `Qwen4QuantInputBatch` with compile-time `[u16; 2048]` permutation LUTs
-//! - Tight inner loops (`16` × 32B loads for `Base-2b`, `32` × 32B loads for `Q4`)
-//! - Forced VEX encoding (`{vex} vpdpbusd`) so generic x86-64 builds NEVER emit EVEX AVX-512 on
-//!   Raptor Lake `i7-13620H`
 //! - Exact IEEE-754 `f32` down-projection FMA (zero `i16` quantization error, `< 1e-4` vs scalar ref)
 //! - Exact `silu(x)` by default (no hard ±10 clamp unless explicitly configured)
 //! - Reusable zero-allocation `Qwen4CpuScratch` (plus thread-local scratch for the simple entry point)
@@ -77,6 +89,7 @@ const FQE_NUM_Q4_G64: usize = Q4_HIDDEN / 64; // 32
 /// `Evex256` requires `AVX2 + FMA + AVX512F + AVX512VL + AVX512-VNNI` (EVEX-encoded
 /// 256-bit `vpdpbusd`). EVEX-256 does NOT depend on VEX AVX-VNNI, so Zen 4 selects
 /// it even when `avxvnni` is absent.
+/// `Evex512` requires `AVX2 + FMA + AVX512F + AVX512BW + AVX512-VNNI` (no VL; explicit opt-in).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuIsaFeatures {
     pub avx2: bool,
@@ -130,7 +143,7 @@ pub enum CpuColdBackend {
 }
 
 impl CpuColdBackend {
-    /// Environment variable for forced backend selection (`scalar`, `vex256`, `evex256`, or `auto`).
+    /// Environment variable for forced backend selection (`scalar`, `vex256`, `evex256`, `evex512`, or `auto`).
     pub const ENV_VAR: &'static str = "FLACT_CPU_BACKEND";
     pub const ALL: [CpuColdBackend; 4] = [Self::Scalar, Self::Vex256, Self::Evex256, Self::Evex512];
 
@@ -1003,6 +1016,131 @@ unsafe fn stage3_reduce_unpermute_q4_avx2(
                 let d = dst_g.add(sub * 16);
                 _mm256_storeu_ps(d, _mm256_add_ps(_mm256_loadu_ps(d), c0));
                 _mm256_storeu_ps(d.add(8), _mm256_add_ps(_mm256_loadu_ps(d.add(8)), c1));
+            }
+        }
+    }
+}
+
+/// ZMM (AVX512F) Stage 3: sum per-thread P23 partials in `tid = 0,1,...` order and unpermute
+/// CPU slot layout to canonical WHT-rotated output. Loads/stores are unaligned because partials
+/// and the caller's output slice are `Vec<f32>`/user slices.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn stage3_reduce_unpermute_p23_evex512(
+    partials: &[f32],
+    nt: usize,
+    batch: usize,
+    y_rot_out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let stride_y = batch * Q4_HIDDEN;
+    let p_base = partials.as_ptr();
+    let y_base = y_rot_out.as_mut_ptr();
+
+    // vpermt2ps indices for 16-slot (4-k) blocks within a 32-slot plane pair.
+    let idx_xy = _mm512_setr_epi32(
+        0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23,
+    );
+    macro_rules! idx_ac {
+        ($base:expr) => {
+            _mm512_setr_epi32(
+                $base, 16 + $base, $base + 1, 17 + $base,
+                $base + 2, 18 + $base, $base + 3, 19 + $base,
+                0, 0, 0, 0, 0, 0, 0, 0,
+            )
+        };
+    }
+    let idx_ac0 = idx_ac!(0);
+    let idx_ac1 = idx_ac!(4);
+    let idx_ac2 = idx_ac!(8);
+    let idx_ac3 = idx_ac!(12);
+
+    macro_rules! reduce16 {
+        ($off:expr) => {{
+            let mut v = _mm512_loadu_ps(p_base.add($off));
+            for tid in 1..nt {
+                v = _mm512_add_ps(v, _mm512_loadu_ps(p_base.add(tid * stride_y + $off)));
+            }
+            v
+        }};
+    }
+
+    for t in 0..batch {
+        let tok_off = t * Q4_HIDDEN;
+        let dst_tok = y_base.add(tok_off);
+        for g in 0..FQE_NUM_P23_G128 {
+            let g_off = tok_off + g * 128;
+            let dst_g = dst_tok.add(g * 128);
+            for sub in 0..2usize {
+                let slot_base = g_off + sub * 16;
+                let p0 = reduce16!(slot_base);
+                let p1 = reduce16!(slot_base + 32);
+                let p2 = reduce16!(slot_base + 64);
+                let p3 = reduce16!(slot_base + 96);
+
+                macro_rules! emit_k {
+                    ($kk:expr, $idx_ac:expr) => {{
+                        let x = _mm512_permutex2var_ps(p0, $idx_ac, p2);
+                        let yv = _mm512_permutex2var_ps(p1, $idx_ac, p3);
+                        let c = _mm512_permutex2var_ps(x, idx_xy, yv);
+                        let d = dst_g.add((sub * 4 + $kk) * 16);
+                        _mm512_storeu_ps(d, _mm512_add_ps(_mm512_loadu_ps(d), c));
+                    }};
+                }
+                emit_k!(0, idx_ac0);
+                emit_k!(1, idx_ac1);
+                emit_k!(2, idx_ac2);
+                emit_k!(3, idx_ac3);
+            }
+        }
+    }
+}
+
+/// ZMM (AVX512F) Stage 3 for Q4: sum per-thread partials in `tid` order, interleave even/odd
+/// nibble planes (crossing 3->4, 7->8 and 15->16 boundaries via full 512-bit permutes), and add
+/// into the caller's unaligned output.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn stage3_reduce_unpermute_q4_evex512(
+    partials: &[f32],
+    nt: usize,
+    batch: usize,
+    y_rot_out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let stride_y = batch * Q4_HIDDEN;
+    let p_base = partials.as_ptr();
+    let y_base = y_rot_out.as_mut_ptr();
+
+    let idx_lo = _mm512_setr_epi32(
+        0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23,
+    );
+    let idx_hi = _mm512_setr_epi32(
+        8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31,
+    );
+
+    for t in 0..batch {
+        let tok_off = t * Q4_HIDDEN;
+        let dst_tok = y_base.add(tok_off);
+        for g in 0..FQE_NUM_Q4_G64 {
+            let g_off = tok_off + g * 64;
+            let dst_g = dst_tok.add(g * 64);
+            for sub in 0..2usize {
+                let off = g_off + sub * 16;
+                let mut even = _mm512_loadu_ps(p_base.add(off));
+                let mut odd = _mm512_loadu_ps(p_base.add(off + 32));
+                for tid in 1..nt {
+                    let tb = p_base.add(tid * stride_y + off);
+                    even = _mm512_add_ps(even, _mm512_loadu_ps(tb));
+                    odd = _mm512_add_ps(odd, _mm512_loadu_ps(tb.add(32)));
+                }
+                let c0 = _mm512_permutex2var_ps(even, idx_lo, odd);
+                let c1 = _mm512_permutex2var_ps(even, idx_hi, odd);
+                let d = dst_g.add(sub * 32);
+                _mm512_storeu_ps(d, _mm512_add_ps(_mm512_loadu_ps(d), c0));
+                _mm512_storeu_ps(d.add(16), _mm512_add_ps(_mm512_loadu_ps(d.add(16)), c1));
             }
         }
     }
@@ -3600,7 +3738,7 @@ pub fn run_qwen4_cold_experts_masked_add_with_backend(
 }
 
 /// Configured zero-allocation entry point with explicit `Qwen4CpuScratch` and optional `swiglu_limit`.
-/// Backend is resolved once here: `FLACT_CPU_BACKEND=scalar|vex256|evex256|auto` or auto-selection.
+/// Backend is resolved once here: `FLACT_CPU_BACKEND=scalar|vex256|evex256|evex512|auto` or auto-selection.
 #[allow(clippy::too_many_arguments)]
 pub fn run_qwen4_cold_experts_masked_add_with_scratch(
     pool: &CpuSpinPool,
@@ -4145,8 +4283,24 @@ fn run_qwen4_cold_experts_masked_add_impl(
     }
 
     // -----------------------------------------------------------------
-    // Stage 3: Fused AVX2 Thread Partial Reduction + Canonical Unpermute
+    // Stage 3: Thread Partial Reduction + Canonical Unpermute
+    // Explicit Evex512 uses ZMM; older backends retain the AVX2 reduction.
     // -----------------------------------------------------------------
+    #[cfg(target_arch = "x86_64")]
+    if backend == CpuColdBackend::Evex512 {
+        if has_p23 {
+            unsafe {
+                stage3_reduce_unpermute_p23_evex512(&scratch.partials_p23, nt, batch, y_rot_out);
+            }
+        }
+        if has_q4 {
+            unsafe {
+                stage3_reduce_unpermute_q4_evex512(&scratch.partials_q4, nt, batch, y_rot_out);
+            }
+        }
+        return;
+    }
+
     #[cfg(target_arch = "x86_64")]
     if CpuIsaFeatures::detect().avx2 {
         if has_p23 {
@@ -6535,6 +6689,154 @@ mod tests {
     }
 
     #[test]
+    fn cold_backend_scheduler_keep_k_scratch_matrix() {
+        // Address the acceptance matrix branches beyond the main equivalence test:
+        // n_active = 2/3/8/9 (Stage 1 static/dynamic split and top-k 8/9 threshold),
+        // keep_k = 0/1/180/511/512/>512 (dense/sparse/clamp), and scratch reuse across
+        // Q3 -> Q4 -> mixed and B=4 -> 1 -> 4 transitions.
+        let (b2, l1, q4) = build_synthetic_fqe_expert(0x5C4E_D01E);
+        let pool = CpuSpinPool::new(4);
+        let mut scratch = Qwen4CpuScratch::new();
+        let mut scratch_ref = Qwen4CpuScratch::new();
+
+        #[cfg(target_arch = "x86_64")]
+        let (backends, executed, skipped) = {
+            let (b, e, sk) = simd_backends_for_test();
+            eprintln!("[scheduler-matrix] executed={e:?} skipped={sk:?}");
+            (b, e, sk)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (backends, executed, skipped) = (
+            vec![CpuColdBackend::Scalar], vec!["scalar"], Vec::<&str>::new(),
+        );
+        let _ = (&executed, &skipped);
+
+        let make_xq = |batch: usize, seed: u64| -> Qwen4QuantInputBatch {
+            let mut rng = Rng::new(seed);
+            let mut x_i8 = [[0i8; Q4_HIDDEN]; Q4_MAX_BATCH];
+            let mut inv_sc = [0.0f32; Q4_MAX_BATCH];
+            for t in 0..batch {
+                inv_sc[t] = 0.013 * (t as f32 + 1.0);
+                for i in 0..Q4_HIDDEN {
+                    x_i8[t][i] = ((rng.next_f32() * 254.0).round() as i32 - 127)
+                        .clamp(-127, 127) as i8;
+                }
+            }
+            Qwen4QuantInputBatch::from_canonical_i8(&x_i8[..batch], &inv_sc[..batch])
+        };
+
+        let compare_y = |got: &[f32], exp: &[f32], label: &str| {
+            let max_diff = got.iter().zip(exp.iter())
+                .map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 2e-4, "{label} max_diff={max_diff}");
+            if exp.iter().any(|&v| v != 0.0) {
+                let cos = cosine_sim(got, exp);
+                assert!(cos > 0.999999, "{label} cos={cos}");
+            }
+        };
+
+        // Dense/sparse counts n_active=2,3,8,9, B=1 and B=4, one and four threads.
+        for &(n_exp, batch, threads) in &[
+            (2usize, 1usize, 1usize),
+            (3, 4, 2),
+            (8, 1, 4),
+            (9, 4, 4),
+        ] {
+            let xq = make_xq(batch, 0x9E00 + n_exp as u64);
+            let full = ((1usize << batch) - 1) as u8;
+            let mut views = Vec::with_capacity(n_exp);
+            for ei in 0..n_exp {
+                let view = match ei % 3 {
+                    0 => Qwen4ColdExpertView::Q2(&b2),
+                    1 => Qwen4ColdExpertView::Q3(&b2, &l1),
+                    _ => Qwen4ColdExpertView::Q4(&q4),
+                };
+                views.push((view, full, [0.19f32, 0.23, 0.11, 0.17]));
+            }
+            for keep_k in [Q4_DEFAULT_KEEP_K, Q4_MOE_INTER] {
+                let mut y_ref = vec![0.125f32; batch * Q4_HIDDEN];
+                run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                    &pool, &mut scratch_ref, &views, &xq, keep_k, threads, None,
+                    CpuColdBackend::Scalar, &mut y_ref,
+                );
+                for &backend in &backends {
+                    let mut y = vec![0.125f32; batch * Q4_HIDDEN];
+                    run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                        &pool, &mut scratch, &views, &xq, keep_k, threads, None,
+                        backend, &mut y,
+                    );
+                    compare_y(&y, &y_ref, &format!(
+                        "counts n_exp={n_exp} B={batch} T={threads} keep_k={keep_k} backend={}",
+                        backend.name()));
+                }
+            }
+        }
+
+        // keep_k matrix (including clamp >512 and empty/zero invariants).
+        let xq1 = make_xq(1, 0x7E00_0001);
+        let views2 = [
+            (Qwen4ColdExpertView::Q2(&b2), 1u8, [0.17f32, 0.0, 0.0, 0.0]),
+            (Qwen4ColdExpertView::Q3(&b2, &l1), 1u8, [0.29f32, 0.0, 0.0, 0.0]),
+        ];
+        for keep_k in [0usize, 1, Q4_DEFAULT_KEEP_K, 511, Q4_MOE_INTER, 513, 1000] {
+            let mut y_ref = vec![0.375f32; Q4_HIDDEN];
+            run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                &pool, &mut scratch_ref, &views2, &xq1, keep_k, 1, None,
+                CpuColdBackend::Scalar, &mut y_ref,
+            );
+            for &backend in &backends {
+                let mut y = vec![0.375f32; Q4_HIDDEN];
+                run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                    &pool, &mut scratch, &views2, &xq1, keep_k, 1, None,
+                    backend, &mut y,
+                );
+                compare_y(&y, &y_ref, &format!(
+                    "keep_k={keep_k} backend={}", backend.name()));
+            }
+            if keep_k == 0 {
+                assert!(y_ref.iter().all(|&v| v == 0.375), "keep_k=0 changed y");
+            }
+        }
+
+        // Scratch reuse across format and batch transitions (B=4 Q3 -> B=1 Q4 -> B=4 mixed).
+        let xq_b4 = make_xq(4, 0x7E00_0004);
+        let seq: Vec<(Vec<(Qwen4ColdExpertView<'_>, u8, [f32; 4])>, &Qwen4QuantInputBatch, usize, usize)> = vec![
+            (vec![
+                (Qwen4ColdExpertView::Q3(&b2, &l1), 0b1111u8, [0.11f32, 0.13, 0.17, 0.19]),
+                (Qwen4ColdExpertView::Q3(&b2, &l1), 0b0011u8, [0.23f32, 0.29, 0.0, 0.0]),
+            ], &xq_b4, Q4_DEFAULT_KEEP_K, 4),
+            (vec![
+                (Qwen4ColdExpertView::Q4(&q4), 0b0001u8, [0.31f32, 0.0, 0.0, 0.0]),
+            ], &xq1, Q4_DEFAULT_KEEP_K, 2),
+            (vec![
+                (Qwen4ColdExpertView::Q2(&b2), 0b1010u8, [0.0f32, 0.17, 0.0, 0.23]),
+                (Qwen4ColdExpertView::Q3(&b2, &l1), 0b0101u8, [0.19f32, 0.0, 0.27, 0.0]),
+                (Qwen4ColdExpertView::Q4(&q4), 0b1111u8, [0.13f32, 0.11, 0.07, 0.05]),
+            ], &xq_b4, Q4_MOE_INTER, 4),
+            (vec![
+                (Qwen4ColdExpertView::Q3(&b2, &l1), 0b1000u8, [0.0f32, 0.0, 0.0, 0.37]),
+            ], &xq_b4, 1, 1),
+        ];
+        for &backend in &backends {
+            for (call_idx, (views, xq, keep_k, threads)) in seq.iter().enumerate() {
+                let batch = xq.batch;
+                let mut y_ref = vec![0.25f32; batch * Q4_HIDDEN];
+                run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                    &pool, &mut scratch_ref, views, xq, *keep_k, 1, None,
+                    CpuColdBackend::Scalar, &mut y_ref,
+                );
+                let mut y = vec![0.25f32; batch * Q4_HIDDEN];
+                run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                    &pool, &mut scratch, views, xq, *keep_k, *threads, None,
+                    backend, &mut y,
+                );
+                compare_y(&y, &y_ref, &format!(
+                    "scratch-seq call={call_idx} backend={}", backend.name()));
+            }
+        }
+    }
+
+    #[test]
     fn p23_only_public_entry_matches_full_input_q2_q3() {
         // Mirrors live_engine.rs: update_p23_only_from_canonical_i8 is used when the cold
         // list contains only Q2/Q3 views; verify it yields identical results to the full
@@ -7065,6 +7367,283 @@ mod tests {
         assert_eq!(flact_core::q23::PROG_BASE2_U8_BIAS, 13);
         assert_eq!(flact_core::q23::LLOYD_Q3_U8_BIAS, 18);
         assert_eq!(flact_core::q4::LLOYD_Q4_U8_BIAS, 27);
+    }
+
+    #[test]
+    fn evex512_weight_rows_end_at_guard_page() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let required_evex512 = std::env::var("FLACT_TEST_REQUIRE_BACKEND")
+                .map(|s| s.trim().eq_ignore_ascii_case("evex512"))
+                .unwrap_or(false);
+            if !zmm512_available_for_test() {
+                if required_evex512 {
+                    panic!("required backend evex512 unavailable for guard-page test");
+                }
+                eprintln!("[evex512-guard-page] executed=[] skipped=[\"evex512\"] (missing AVX512F/BW/VNNI)");
+                return;
+            }
+            use std::ffi::c_void;
+            extern "C" {
+                fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+                fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+                fn munmap(addr: *mut c_void, len: usize) -> i32;
+            }
+            const PROT_READ: i32 = 1;
+            const PROT_WRITE: i32 = 2;
+            const PROT_NONE: i32 = 0;
+            const MAP_PRIVATE: i32 = 2;
+            const MAP_ANONYMOUS: i32 = 0x20;
+            const PAGE: usize = 4096usize;
+
+            struct GuardedBytes {
+                base: *mut c_void,
+                len: usize,
+                ptr: *const u8,
+            }
+            impl GuardedBytes {
+                fn new(src: &[u8], page: usize) -> Option<Self> {
+                    assert!(src.len() <= page);
+                    let total = 2 * page;
+                    let base = unsafe {
+                        mmap(std::ptr::null_mut(), total, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+                    };
+                    if base == usize::MAX as *mut c_void || base.is_null() {
+                        return None;
+                    }
+                    if unsafe { mprotect((base as *mut u8).add(page) as *mut c_void, page, PROT_NONE) } != 0 {
+                        unsafe { munmap(base, total); }
+                        return None;
+                    }
+                    let ptr = unsafe { (base as *mut u8).add(page - src.len()) };
+                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len()); }
+                    Some(Self { base, len: total, ptr })
+                }
+                fn as_ptr(&self) -> *const u8 { self.ptr }
+            }
+            impl Drop for GuardedBytes {
+                fn drop(&mut self) {
+                    unsafe { munmap(self.base, self.len); }
+                }
+            }
+
+            let mut seed: u64 = 0x6A4D_5A6E_0001u64;
+            let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+            let mut make = |len: usize| -> Vec<u8> {
+                (0..len).map(|_| (next() >> 32) as u8).collect()
+            };
+            let q4 = make(FQE_Q4_ROW_BYTES);
+            let b2a = make(FQE_BASE2_ROW_BYTES);
+            let b2b = make(FQE_BASE2_ROW_BYTES);
+            let l1a = make(FQE_LSB1_ROW_BYTES);
+            let l1b = make(FQE_LSB1_ROW_BYTES);
+            let (q4g, b2ag, b2bg, l1ag, l1bg) = match (
+                GuardedBytes::new(&q4, PAGE), GuardedBytes::new(&b2a, PAGE), GuardedBytes::new(&b2b, PAGE),
+                GuardedBytes::new(&l1a, PAGE), GuardedBytes::new(&l1b, PAGE),
+            ) {
+                (Some(q), Some(a), Some(b), Some(la), Some(lb)) => (q, a, b, la, lb),
+                _ => {
+                    if required_evex512 { panic!("mmap guard pages unavailable"); }
+                    eprintln!("[evex512-guard-page] mmap PROT_NONE unavailable; skipped");
+                    return;
+                }
+            };
+            let mut x_i8 = [[0i8; Q4_HIDDEN]; Q4_MAX_BATCH];
+            for t in 0..Q4_MAX_BATCH {
+                for i in 0..Q4_HIDDEN { x_i8[t][i] = (next() >> 24) as i8; }
+            }
+            let xq = Qwen4QuantInputBatch::from_canonical_i8(&x_i8, &[0.01, 0.02, 0.03, 0.04]);
+            let mut y = vec![0.0f32; Q4_MAX_BATCH * Q4_HIDDEN];
+            let yp = y.as_mut_ptr();
+            unsafe {
+                // Dot single and pair, all formats, NT=1 and NT=4.
+                let _ = dot_q4_evex512_nt::<1>(q4g.as_ptr(), 0.13, &xq, &[3]);
+                let _ = dot_q4_evex512_nt::<4>(q4g.as_ptr(), 0.13, &xq, &[2, 0, 3, 1]);
+                let _ = dot_p23_evex512_nt::<false, 1>(b2ag.as_ptr(), std::ptr::null(), 0.17, &xq, &[0]);
+                let _ = dot_p23_evex512_nt::<false, 4>(b2ag.as_ptr(), std::ptr::null(), 0.17, &xq, &[2, 0, 3, 1]);
+                let _ = dot_p23_evex512_nt::<true, 1>(b2ag.as_ptr(), l1ag.as_ptr(), 0.19, &xq, &[1]);
+                let _ = dot_p23_evex512_nt::<true, 4>(b2ag.as_ptr(), l1ag.as_ptr(), 0.19, &xq, &[2, 0, 3, 1]);
+                let _ = dot_pair_q4_evex512_nt::<1>(q4g.as_ptr(), 0.11, q4g.as_ptr(), 0.23, &xq, &[3]);
+                let _ = dot_pair_q4_evex512_nt::<4>(q4g.as_ptr(), 0.11, q4g.as_ptr(), 0.23, &xq, &[2, 0, 3, 1]);
+                let _ = dot_pair_p23_evex512_nt::<false, 1>(
+                    b2ag.as_ptr(), std::ptr::null(), 0.11, b2bg.as_ptr(), std::ptr::null(), 0.23, &xq, &[3]);
+                let _ = dot_pair_p23_evex512_nt::<false, 4>(
+                    b2ag.as_ptr(), std::ptr::null(), 0.11, b2bg.as_ptr(), std::ptr::null(), 0.23, &xq, &[2, 0, 3, 1]);
+                let _ = dot_pair_p23_evex512_nt::<true, 1>(
+                    b2ag.as_ptr(), l1ag.as_ptr(), 0.11, b2bg.as_ptr(), l1bg.as_ptr(), 0.23, &xq, &[3]);
+                let _ = dot_pair_p23_evex512_nt::<true, 4>(
+                    b2ag.as_ptr(), l1ag.as_ptr(), 0.11, b2bg.as_ptr(), l1bg.as_ptr(), 0.23, &xq, &[2, 0, 3, 1]);
+                // Down kernels.
+                axpy_p23_f32_one_evex512_masked::<false>(b2ag.as_ptr(), std::ptr::null(), [0.1; 4], &[2, 0, 3, 1], yp);
+                axpy_p23_f32_one_evex512_masked::<true>(b2ag.as_ptr(), l1ag.as_ptr(), [0.1; 4], &[2, 0, 3, 1], yp);
+                axpy_p23_f32_two_evex512::<false>(
+                    b2ag.as_ptr(), std::ptr::null(), 0.11, b2bg.as_ptr(), std::ptr::null(), 0.23, yp);
+                axpy_p23_f32_two_evex512::<true>(
+                    b2ag.as_ptr(), l1ag.as_ptr(), 0.11, b2bg.as_ptr(), l1bg.as_ptr(), 0.23, yp);
+                axpy_q4_f32_one_evex512_masked(q4g.as_ptr(), [0.1; 4], &[2, 0, 3, 1], yp);
+            }
+            eprintln!("[evex512-guard-page] executed=[\"evex512\"] skipped=[]");
+        }
+    }
+
+    #[test]
+    fn evex512_stage3_reduction_and_unpermute() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let required_evex512 = std::env::var("FLACT_TEST_REQUIRE_BACKEND")
+                .map(|s| s.trim().eq_ignore_ascii_case("evex512"))
+                .unwrap_or(false);
+            if !zmm512_available_for_test() {
+                if required_evex512 {
+                    panic!("required backend evex512 unavailable for Stage 3 test (need avx512f+bw+vnni+avx2+fma)");
+                }
+                eprintln!("[evex512-stage3] executed=[] skipped=[\"evex512\"] (missing AVX512F/BW/VNNI)");
+                return;
+            }
+            eprintln!("[evex512-stage3] executed=[\"evex512\"] skipped=[]");
+
+            fn next_u64(seed: &mut u64) -> u64 {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 7;
+                *seed ^= *seed << 17;
+                *seed
+            }
+            let mut seed = 0x57A6_E351_2026_0001u64;
+            let guard = -9876.25f32;
+
+            let build_partials = |seed: &mut u64, nt: usize, batch: usize, pre: usize, post: usize|
+                -> Vec<f32>
+            {
+                let stride = batch * Q4_HIDDEN;
+                let mut buf = vec![guard; pre + nt * stride + post];
+                for tid in 0..nt {
+                    for t in 0..batch {
+                        for pos in 0..Q4_HIDDEN {
+                            let uid = ((tid * 11 + t * 5) * Q4_HIDDEN + pos) as f32
+                                * 0.001_953_125_f32;
+                            let rnd = ((next_u64(seed) >> 36) as i32 - 8_000_000) as f32
+                                * 0.000_017_f32;
+                            buf[pre + tid * stride + t * Q4_HIDDEN + pos] = uid + rnd;
+                        }
+                    }
+                }
+                buf
+            };
+
+            for &(nt, batch) in &[(1usize, 1usize), (2, 3), (3, 2), (4, 1)] {
+                let stride = batch * Q4_HIDDEN;
+                let pre = 1usize;
+                let post = 9usize;
+
+                // ---- P23 ----
+                {
+                    let pbuf = build_partials(&mut seed, nt, batch, pre, post);
+                    let partials = &pbuf[pre..pre + nt * stride];
+                    let mut ybuf = vec![guard; 1 + stride + 7];
+                    for i in 0..stride {
+                        let r = ((next_u64(&mut seed) >> 40) as i32 - 7_000_000) as f32
+                            * 0.000_091_f32;
+                        ybuf[1 + i] = r;
+                    }
+                    let mut expected = ybuf.clone();
+                    for t in 0..batch {
+                        for pos in 0..Q4_HIDDEN {
+                            let mut sum = partials[t * Q4_HIDDEN + pos];
+                            for tid in 1..nt {
+                                sum += partials[tid * stride + t * Q4_HIDDEN + pos];
+                            }
+                            let canon = P23_SLOT_TO_CANON[pos] as usize;
+                            expected[1 + t * Q4_HIDDEN + canon] += sum;
+                        }
+                    }
+                    let mut y = ybuf.clone();
+                    unsafe {
+                        stage3_reduce_unpermute_p23_evex512(
+                            partials, nt, batch, &mut y[1..1 + stride]);
+                    }
+                    for i in 0..y.len() {
+                        assert_eq!(y[i].to_bits(), expected[i].to_bits(),
+                            "p23 stage3 mismatch nt={nt} batch={batch} idx={i}");
+                    }
+                }
+
+                // ---- Q4 ----
+                {
+                    let pbuf = build_partials(&mut seed, nt, batch, pre, post);
+                    let partials = &pbuf[pre..pre + nt * stride];
+                    let mut ybuf = vec![guard; 3 + stride + 5];
+                    for i in 0..stride {
+                        let r = ((next_u64(&mut seed) >> 40) as i32 - 6_500_000) as f32
+                            * 0.000_057_f32;
+                        ybuf[3 + i] = r;
+                    }
+                    let mut expected = ybuf.clone();
+                    for t in 0..batch {
+                        for pos in 0..Q4_HIDDEN {
+                            let mut sum = partials[t * Q4_HIDDEN + pos];
+                            for tid in 1..nt {
+                                sum += partials[tid * stride + t * Q4_HIDDEN + pos];
+                            }
+                            let canon = Q4_SLOT_TO_CANON[pos] as usize;
+                            expected[3 + t * Q4_HIDDEN + canon] += sum;
+                        }
+                    }
+                    let mut y = ybuf.clone();
+                    unsafe {
+                        stage3_reduce_unpermute_q4_evex512(
+                            partials, nt, batch, &mut y[3..3 + stride]);
+                    }
+                    for i in 0..y.len() {
+                        assert_eq!(y[i].to_bits(), expected[i].to_bits(),
+                            "q4 stage3 mismatch nt={nt} batch={batch} idx={i}");
+                    }
+                }
+            }
+
+            // Mixed-format accumulation into the same y: P23 must be added before Q4.
+            {
+                let nt = 3usize;
+                let batch = 2usize;
+                let stride = batch * Q4_HIDDEN;
+                let p23_buf = build_partials(&mut seed, nt, batch, 1, 4);
+                let q4_buf = build_partials(&mut seed, nt, batch, 2, 6);
+                let p23 = &p23_buf[1..1 + nt * stride];
+                let q4 = &q4_buf[2..2 + nt * stride];
+                let mut y0 = vec![guard; 1 + stride + 3];
+                for i in 0..stride {
+                    let r = ((next_u64(&mut seed) >> 40) as i32 - 4_000_000) as f32
+                        * 0.000_033_f32;
+                    y0[1 + i] = r;
+                }
+                let mut expected = y0.clone();
+                for t in 0..batch {
+                    for pos in 0..Q4_HIDDEN {
+                        let mut sum = p23[t * Q4_HIDDEN + pos];
+                        for tid in 1..nt { sum += p23[tid * stride + t * Q4_HIDDEN + pos]; }
+                        let c = P23_SLOT_TO_CANON[pos] as usize;
+                        expected[1 + t * Q4_HIDDEN + c] += sum;
+                    }
+                }
+                for t in 0..batch {
+                    for pos in 0..Q4_HIDDEN {
+                        let mut sum = q4[t * Q4_HIDDEN + pos];
+                        for tid in 1..nt { sum += q4[tid * stride + t * Q4_HIDDEN + pos]; }
+                        let c = Q4_SLOT_TO_CANON[pos] as usize;
+                        expected[1 + t * Q4_HIDDEN + c] += sum;
+                    }
+                }
+                let mut y = y0.clone();
+                unsafe {
+                    stage3_reduce_unpermute_p23_evex512(p23, nt, batch, &mut y[1..1 + stride]);
+                    stage3_reduce_unpermute_q4_evex512(q4, nt, batch, &mut y[1..1 + stride]);
+                }
+                for i in 0..y.len() {
+                    assert_eq!(y[i].to_bits(), expected[i].to_bits(),
+                        "mixed stage3 mismatch idx={i}");
+                }
+            }
+        }
     }
 
     #[test]
