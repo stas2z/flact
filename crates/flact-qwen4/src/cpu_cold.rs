@@ -2145,9 +2145,15 @@ unsafe fn axpy_q4_f32_one_nt<const NT: usize>(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
+macro_rules! define_dense_chunk_simd {
+    (
+        $(#[$attrs:meta])*
+        fn $name:ident,
+        $pair_p23:ident, $pair_q4:ident,
+        $axpy_p23_two:ident, $axpy_p23_one:ident, $axpy_q4_one:ident
+    ) => {
+        $(#[$attrs])*
+        unsafe fn $name<const NT: usize>(
     view: Qwen4ColdExpertView<'_>,
     weights: [f32; Q4_MAX_BATCH],
     xq: &Qwen4QuantInputBatch,
@@ -2186,7 +2192,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                     let gl0 = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
                     let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
                     let (ul0, dl0) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                    let (gv0, uv0) = dot_pair_p23_vnni_nt::<true, 1>(
+                    let (gv0, uv0) = $pair_p23::<true, 1>(
                         gb0.as_ptr(),
                         gl0.as_ptr(),
                         view.gate_scale_at(j),
@@ -2206,7 +2212,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                     let gl1 = Qwen4ColdExpertView::lsb1_gate_row(l1, j2);
                     let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
                     let (ul1, dl1) = Qwen4ColdExpertView::lsb1_neuron(l1, j2);
-                    let (gv1, uv1) = dot_pair_p23_vnni_nt::<true, 1>(
+                    let (gv1, uv1) = $pair_p23::<true, 1>(
                         gb1.as_ptr(),
                         gl1.as_ptr(),
                         view.gate_scale_at(j2),
@@ -2221,7 +2227,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                         * view.dn_scale_at(j2)
                         * w0;
 
-                    axpy_p23_f32_two_nt1::<true>(
+                    $axpy_p23_two::<true>(
                         db0.as_ptr(),
                         dl0.as_ptr(),
                         c0,
@@ -2237,7 +2243,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                     let gl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
                     let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
                     let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<true, 1>(
+                    let (gvals, uvals) = $pair_p23::<true, 1>(
                         gb.as_ptr(),
                         gl.as_ptr(),
                         view.gate_scale_at(j),
@@ -2252,7 +2258,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                         * uvals[t0]
                         * view.dn_scale_at(j)
                         * w0;
-                    axpy_p23_f32_one_nt::<true, 1>(db.as_ptr(), dl.as_ptr(), coeffs, toks, local_p23);
+                    $axpy_p23_one::<true, 1>(db.as_ptr(), dl.as_ptr(), coeffs, toks, local_p23);
                 }
             } else {
                 for j in j0..j1 {
@@ -2278,7 +2284,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                     let g_sc = view.gate_scale_at(j);
                     let u_sc = view.up_scale_at(j);
                     let dn_sc = view.dn_scale_at(j);
-                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<true, NT>(
+                    let (gvals, uvals) = $pair_p23::<true, NT>(
                         gb.as_ptr(),
                         gl.as_ptr(),
                         g_sc,
@@ -2293,7 +2299,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                         let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
                         coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
                     }
-                    axpy_p23_f32_one_nt::<true, NT>(
+                    $axpy_p23_one::<true, NT>(
                         db.as_ptr(),
                         dl.as_ptr(),
                         coeffs,
@@ -2321,7 +2327,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                     }
                     let gb0 = Qwen4ColdExpertView::base2_gate_row(b2, j);
                     let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let (gv0, uv0) = dot_pair_p23_vnni_nt::<false, 1>(
+                    let (gv0, uv0) = $pair_p23::<false, 1>(
                         gb0.as_ptr(),
                         std::ptr::null(),
                         view.gate_scale_at(j),
@@ -2339,7 +2345,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                     let j2 = j + 1;
                     let gb1 = Qwen4ColdExpertView::base2_gate_row(b2, j2);
                     let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
-                    let (gv1, uv1) = dot_pair_p23_vnni_nt::<false, 1>(
+                    let (gv1, uv1) = $pair_p23::<false, 1>(
                         gb1.as_ptr(),
                         std::ptr::null(),
                         view.gate_scale_at(j2),
@@ -2354,7 +2360,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                         * view.dn_scale_at(j2)
                         * w0;
 
-                    axpy_p23_f32_two_nt1::<false>(
+                    $axpy_p23_two::<false>(
                         db0.as_ptr(),
                         std::ptr::null(),
                         c0,
@@ -2368,7 +2374,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                 if j < j1 {
                     let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
                     let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<false, 1>(
+                    let (gvals, uvals) = $pair_p23::<false, 1>(
                         gb.as_ptr(),
                         std::ptr::null(),
                         view.gate_scale_at(j),
@@ -2383,7 +2389,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                         * uvals[t0]
                         * view.dn_scale_at(j)
                         * w0;
-                    axpy_p23_f32_one_nt::<false, 1>(
+                    $axpy_p23_one::<false, 1>(
                         db.as_ptr(),
                         std::ptr::null(),
                         coeffs,
@@ -2407,7 +2413,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                     let g_sc = view.gate_scale_at(j);
                     let u_sc = view.up_scale_at(j);
                     let dn_sc = view.dn_scale_at(j);
-                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<false, NT>(
+                    let (gvals, uvals) = $pair_p23::<false, NT>(
                         gb.as_ptr(),
                         std::ptr::null(),
                         g_sc,
@@ -2422,7 +2428,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                         let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
                         coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
                     }
-                    axpy_p23_f32_one_nt::<false, NT>(
+                    $axpy_p23_one::<false, NT>(
                         db.as_ptr(),
                         std::ptr::null(),
                         coeffs,
@@ -2448,7 +2454,7 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                 let g_sc = view.gate_scale_at(j);
                 let u_sc = view.up_scale_at(j);
                 let dn_sc = view.dn_scale_at(j);
-                let (gvals, uvals) = dot_pair_q4_vnni_nt::<NT>(
+                let (gvals, uvals) = $pair_q4::<NT>(
                     gq.as_ptr(),
                     g_sc,
                     uq.as_ptr(),
@@ -2461,11 +2467,32 @@ unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
                     let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
                     coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
                 }
-                axpy_q4_f32_one_nt::<NT>(dq.as_ptr(), coeffs, toks, local_q4);
+                $axpy_q4_one::<NT>(dq.as_ptr(), coeffs, toks, local_q4);
             }
         }
     }
 }
+
+    };
+}
+
+// VEX-256 backend (forced VEX encoding in dpbusd_vex).
+define_dense_chunk_simd!(
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    fn run_dense_chunk_vex_nt,
+    dot_pair_p23_vnni_nt, dot_pair_q4_vnni_nt,
+    axpy_p23_f32_two_nt1, axpy_p23_f32_one_nt, axpy_q4_f32_one_nt
+);
+
+// EVEX-256 backend (AVX512F + AVX512VL + AVX512-VNNI; does not require VEX AVX-VNNI).
+define_dense_chunk_simd!(
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+    fn run_dense_chunk_evex_nt,
+    dot_pair_p23_evex_nt, dot_pair_q4_evex_nt,
+    axpy_p23_f32_two_nt1, axpy_p23_f32_one_nt, axpy_q4_f32_one_nt
+);
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
@@ -4281,328 +4308,6 @@ unsafe fn dot_pair_q4_evex_nt<const NT: usize>(
     (gres, ures)
 }
 
-// ==== AVX512-VNNI + AVX512VL EVEX-256 mirror (runtime-dispatched on Zen 4) ====
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
-unsafe fn run_dense_chunk_evex_nt<const NT: usize>(
-    view: Qwen4ColdExpertView<'_>,
-    weights: [f32; Q4_MAX_BATCH],
-    xq: &Qwen4QuantInputBatch,
-    toks: &[usize],
-    j0: usize,
-    j1: usize,
-    swiglu_limit: Option<f32>,
-    local_p23: *mut f32,
-    local_q4: *mut f32,
-) {
-    let pf = prefetch_dist();
-    match view {
-        Qwen4ColdExpertView::Q3(b2, l1) => {
-            if NT == 1 {
-                let t0 = toks[0];
-                let w0 = weights[t0];
-                let y0_ptr = local_p23.add(t0 * Q4_HIDDEN);
-                let mut j = j0;
-                while j + 1 < j1 {
-                    if pf > 0 && j + 1 + pf < j1 {
-                        let jp = j + 1 + pf;
-                        prefetch_range_128(
-                            Qwen4ColdExpertView::base2_gate_row(b2, jp).as_ptr(),
-                            FQE_BASE2_ROW_BYTES,
-                        );
-                        prefetch_range_128(
-                            Qwen4ColdExpertView::lsb1_gate_row(l1, jp).as_ptr(),
-                            FQE_LSB1_ROW_BYTES,
-                        );
-                        let (ub_p, _) = Qwen4ColdExpertView::base2_neuron(b2, jp);
-                        let (ul_p, _) = Qwen4ColdExpertView::lsb1_neuron(l1, jp);
-                        prefetch_range_128(ub_p.as_ptr(), FQE_BASE2_NEURON_STRIDE);
-                        prefetch_range_128(ul_p.as_ptr(), FQE_LSB1_NEURON_STRIDE);
-                    }
-                    let gb0 = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                    let gl0 = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
-                    let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let (ul0, dl0) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                    let (gv0, uv0) = dot_pair_p23_evex_nt::<true, 1>(
-                        gb0.as_ptr(),
-                        gl0.as_ptr(),
-                        view.gate_scale_at(j),
-                        ub0.as_ptr(),
-                        ul0.as_ptr(),
-                        view.up_scale_at(j),
-                        xq,
-                        toks,
-                    );
-                    let c0 = silu_maybe_clamped(gv0[t0], swiglu_limit)
-                        * uv0[t0]
-                        * view.dn_scale_at(j)
-                        * w0;
-
-                    let j2 = j + 1;
-                    let gb1 = Qwen4ColdExpertView::base2_gate_row(b2, j2);
-                    let gl1 = Qwen4ColdExpertView::lsb1_gate_row(l1, j2);
-                    let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
-                    let (ul1, dl1) = Qwen4ColdExpertView::lsb1_neuron(l1, j2);
-                    let (gv1, uv1) = dot_pair_p23_evex_nt::<true, 1>(
-                        gb1.as_ptr(),
-                        gl1.as_ptr(),
-                        view.gate_scale_at(j2),
-                        ub1.as_ptr(),
-                        ul1.as_ptr(),
-                        view.up_scale_at(j2),
-                        xq,
-                        toks,
-                    );
-                    let c1 = silu_maybe_clamped(gv1[t0], swiglu_limit)
-                        * uv1[t0]
-                        * view.dn_scale_at(j2)
-                        * w0;
-
-                    axpy_p23_f32_two_nt1::<true>(
-                        db0.as_ptr(),
-                        dl0.as_ptr(),
-                        c0,
-                        db1.as_ptr(),
-                        dl1.as_ptr(),
-                        c1,
-                        y0_ptr,
-                    );
-                    j += 2;
-                }
-                if j < j1 {
-                    let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                    let gl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
-                    let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                    let (gvals, uvals) = dot_pair_p23_evex_nt::<true, 1>(
-                        gb.as_ptr(),
-                        gl.as_ptr(),
-                        view.gate_scale_at(j),
-                        ub.as_ptr(),
-                        ul.as_ptr(),
-                        view.up_scale_at(j),
-                        xq,
-                        toks,
-                    );
-                    let mut coeffs = [0.0f32; Q4_MAX_BATCH];
-                    coeffs[t0] = silu_maybe_clamped(gvals[t0], swiglu_limit)
-                        * uvals[t0]
-                        * view.dn_scale_at(j)
-                        * w0;
-                    axpy_p23_f32_one_nt::<true, 1>(db.as_ptr(), dl.as_ptr(), coeffs, toks, local_p23);
-                }
-            } else {
-                for j in j0..j1 {
-                    if pf > 0 && j + pf < j1 {
-                        let jp = j + pf;
-                        prefetch_range_128(
-                            Qwen4ColdExpertView::base2_gate_row(b2, jp).as_ptr(),
-                            FQE_BASE2_ROW_BYTES,
-                        );
-                        prefetch_range_128(
-                            Qwen4ColdExpertView::lsb1_gate_row(l1, jp).as_ptr(),
-                            FQE_LSB1_ROW_BYTES,
-                        );
-                        let (ub_p, _) = Qwen4ColdExpertView::base2_neuron(b2, jp);
-                        let (ul_p, _) = Qwen4ColdExpertView::lsb1_neuron(l1, jp);
-                        prefetch_range_128(ub_p.as_ptr(), FQE_BASE2_NEURON_STRIDE);
-                        prefetch_range_128(ul_p.as_ptr(), FQE_LSB1_NEURON_STRIDE);
-                    }
-                    let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                    let gl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
-                    let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                    let g_sc = view.gate_scale_at(j);
-                    let u_sc = view.up_scale_at(j);
-                    let dn_sc = view.dn_scale_at(j);
-                    let (gvals, uvals) = dot_pair_p23_evex_nt::<true, NT>(
-                        gb.as_ptr(),
-                        gl.as_ptr(),
-                        g_sc,
-                        ub.as_ptr(),
-                        ul.as_ptr(),
-                        u_sc,
-                        xq,
-                        toks,
-                    );
-                    let mut coeffs = [0.0f32; Q4_MAX_BATCH];
-                    for &t in toks {
-                        let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
-                        coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
-                    }
-                    axpy_p23_f32_one_nt::<true, NT>(
-                        db.as_ptr(),
-                        dl.as_ptr(),
-                        coeffs,
-                        toks,
-                        local_p23,
-                    );
-                }
-            }
-        }
-        Qwen4ColdExpertView::Q2(b2) => {
-            if NT == 1 {
-                let t0 = toks[0];
-                let w0 = weights[t0];
-                let y0_ptr = local_p23.add(t0 * Q4_HIDDEN);
-                let mut j = j0;
-                while j + 1 < j1 {
-                    if pf > 0 && j + 1 + pf < j1 {
-                        let jp = j + 1 + pf;
-                        prefetch_range_128(
-                            Qwen4ColdExpertView::base2_gate_row(b2, jp).as_ptr(),
-                            FQE_BASE2_ROW_BYTES,
-                        );
-                        let (ub_p, _) = Qwen4ColdExpertView::base2_neuron(b2, jp);
-                        prefetch_range_128(ub_p.as_ptr(), FQE_BASE2_NEURON_STRIDE);
-                    }
-                    let gb0 = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                    let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let (gv0, uv0) = dot_pair_p23_evex_nt::<false, 1>(
-                        gb0.as_ptr(),
-                        std::ptr::null(),
-                        view.gate_scale_at(j),
-                        ub0.as_ptr(),
-                        std::ptr::null(),
-                        view.up_scale_at(j),
-                        xq,
-                        toks,
-                    );
-                    let c0 = silu_maybe_clamped(gv0[t0], swiglu_limit)
-                        * uv0[t0]
-                        * view.dn_scale_at(j)
-                        * w0;
-
-                    let j2 = j + 1;
-                    let gb1 = Qwen4ColdExpertView::base2_gate_row(b2, j2);
-                    let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
-                    let (gv1, uv1) = dot_pair_p23_evex_nt::<false, 1>(
-                        gb1.as_ptr(),
-                        std::ptr::null(),
-                        view.gate_scale_at(j2),
-                        ub1.as_ptr(),
-                        std::ptr::null(),
-                        view.up_scale_at(j2),
-                        xq,
-                        toks,
-                    );
-                    let c1 = silu_maybe_clamped(gv1[t0], swiglu_limit)
-                        * uv1[t0]
-                        * view.dn_scale_at(j2)
-                        * w0;
-
-                    axpy_p23_f32_two_nt1::<false>(
-                        db0.as_ptr(),
-                        std::ptr::null(),
-                        c0,
-                        db1.as_ptr(),
-                        std::ptr::null(),
-                        c1,
-                        y0_ptr,
-                    );
-                    j += 2;
-                }
-                if j < j1 {
-                    let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                    let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let (gvals, uvals) = dot_pair_p23_evex_nt::<false, 1>(
-                        gb.as_ptr(),
-                        std::ptr::null(),
-                        view.gate_scale_at(j),
-                        ub.as_ptr(),
-                        std::ptr::null(),
-                        view.up_scale_at(j),
-                        xq,
-                        toks,
-                    );
-                    let mut coeffs = [0.0f32; Q4_MAX_BATCH];
-                    coeffs[t0] = silu_maybe_clamped(gvals[t0], swiglu_limit)
-                        * uvals[t0]
-                        * view.dn_scale_at(j)
-                        * w0;
-                    axpy_p23_f32_one_nt::<false, 1>(
-                        db.as_ptr(),
-                        std::ptr::null(),
-                        coeffs,
-                        toks,
-                        local_p23,
-                    );
-                }
-            } else {
-                for j in j0..j1 {
-                    if pf > 0 && j + pf < j1 {
-                        let jp = j + pf;
-                        prefetch_range_128(
-                            Qwen4ColdExpertView::base2_gate_row(b2, jp).as_ptr(),
-                            FQE_BASE2_ROW_BYTES,
-                        );
-                        let (ub_p, _) = Qwen4ColdExpertView::base2_neuron(b2, jp);
-                        prefetch_range_128(ub_p.as_ptr(), FQE_BASE2_NEURON_STRIDE);
-                    }
-                    let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                    let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let g_sc = view.gate_scale_at(j);
-                    let u_sc = view.up_scale_at(j);
-                    let dn_sc = view.dn_scale_at(j);
-                    let (gvals, uvals) = dot_pair_p23_evex_nt::<false, NT>(
-                        gb.as_ptr(),
-                        std::ptr::null(),
-                        g_sc,
-                        ub.as_ptr(),
-                        std::ptr::null(),
-                        u_sc,
-                        xq,
-                        toks,
-                    );
-                    let mut coeffs = [0.0f32; Q4_MAX_BATCH];
-                    for &t in toks {
-                        let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
-                        coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
-                    }
-                    axpy_p23_f32_one_nt::<false, NT>(
-                        db.as_ptr(),
-                        std::ptr::null(),
-                        coeffs,
-                        toks,
-                        local_p23,
-                    );
-                }
-            }
-        }
-        Qwen4ColdExpertView::Q4(q4) => {
-            for j in j0..j1 {
-                if pf > 0 && j + pf < j1 {
-                    let jp = j + pf;
-                    prefetch_range_128(
-                        Qwen4ColdExpertView::q4_gate_row(q4, jp).as_ptr(),
-                        FQE_Q4_ROW_BYTES,
-                    );
-                    let (uq_p, _) = Qwen4ColdExpertView::q4_neuron(q4, jp);
-                    prefetch_range_128(uq_p.as_ptr(), FQE_Q4_NEURON_STRIDE);
-                }
-                let gq = Qwen4ColdExpertView::q4_gate_row(q4, j);
-                let (uq, dq) = Qwen4ColdExpertView::q4_neuron(q4, j);
-                let g_sc = view.gate_scale_at(j);
-                let u_sc = view.up_scale_at(j);
-                let dn_sc = view.dn_scale_at(j);
-                let (gvals, uvals) = dot_pair_q4_evex_nt::<NT>(
-                    gq.as_ptr(),
-                    g_sc,
-                    uq.as_ptr(),
-                    u_sc,
-                    xq,
-                    toks,
-                );
-                let mut coeffs = [0.0f32; Q4_MAX_BATCH];
-                for &t in toks {
-                    let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
-                    coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
-                }
-                axpy_q4_f32_one_nt::<NT>(dq.as_ptr(), coeffs, toks, local_q4);
-            }
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
