@@ -33,3 +33,9 @@ __pycache__/
 *.tmp
 device_profile.json
 *hotmap*.json
+
+# Local implementation plan
+/docs/plans/evex256-evex512.md
+
+# Local helper tools (not part of the repository)
+/local-tools/
