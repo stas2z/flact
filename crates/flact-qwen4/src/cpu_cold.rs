@@ -1028,6 +1028,9 @@ unsafe fn dpbusd_evex256(
 }
 
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
 unsafe fn hsum32(v: std::arch::x86_64::__m256i) -> i32 {
     use std::arch::x86_64::*;
     let s4 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
