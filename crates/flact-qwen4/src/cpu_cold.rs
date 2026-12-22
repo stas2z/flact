@@ -11,8 +11,8 @@
 //! - Exact `silu(x)` by default (no hard ±10 clamp unless explicitly configured)
 //! - Reusable zero-allocation `Qwen4CpuScratch` (plus thread-local scratch for the simple entry point)
 
-use flact_core::q23::{cpu_slot_to_canon, LLOYD_Q3_I8, PROG_BASE2_I8};
-use flact_core::q4::{cpu_q4_slot_to_canon, LLOYD_Q4_I8};
+use flact_core::q23::{cpu_slot_to_canon, LLOYD_Q3_I8, LLOYD_Q3_U8, PROG_BASE2_I8, PROG_BASE2_U8};
+use flact_core::q4::{cpu_q4_slot_to_canon, LLOYD_Q4_I8, LLOYD_Q4_U8};
 use flact_engine::tier_dispatcher::CpuSpinPool;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4309,11 +4309,517 @@ unsafe fn dot_pair_q4_evex_nt<const NT: usize>(
 }
 
 
+// =========================================================================
+// AVX-512 VNNI 512-bit (ZMM) private dot kernels (Milestone I)
+// Requires AVX2 + FMA + AVX512F + AVX512BW + AVX512VNNI; no VL/DQ/VBMI needed.
+// =========================================================================
+
+const Q23_Q2_LUT16: [u8; 16] = {
+    let mut a = [0u8; 16];
+    a[0] = PROG_BASE2_U8[0];
+    a[1] = PROG_BASE2_U8[1];
+    a[2] = PROG_BASE2_U8[2];
+    a[3] = PROG_BASE2_U8[3];
+    a
+};
+const Q23_Q3_LUT16: [u8; 16] = {
+    let mut a = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        a[i] = LLOYD_Q3_U8[i];
+        i += 1;
+    }
+    a
+};
+const Q23_Q2_ALT16: [u8; 16] = {
+    let mut a = [0u8; 16];
+    a[4] = PROG_BASE2_U8[1];
+    a[8] = PROG_BASE2_U8[2];
+    a[12] = PROG_BASE2_U8[3];
+    a
+};
+const Q23_Q3_ALT16: [u8; 16] = {
+    let mut a = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        a[i * 2] = LLOYD_Q3_U8[i];
+        i += 1;
+    }
+    a
+};
+const fn make_p23_lut_512(base: [u8; 16], alt: [u8; 16]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut lane = 0usize;
+    while lane < 4 {
+        let mut i = 0usize;
+        while i < 16 {
+            out[lane * 16 + i] = if lane < 2 { base[i] } else { alt[i] };
+            i += 1;
+        }
+        lane += 1;
+    }
+    out
+}
+const P23_Q2_LUT_512: [u8; 64] = make_p23_lut_512(Q23_Q2_LUT16, Q23_Q2_ALT16);
+const P23_Q3_LUT_512: [u8; 64] = make_p23_lut_512(Q23_Q3_LUT16, Q23_Q3_ALT16);
+const Q4_LUT_512: [u8; 64] = {
+    let mut out = [0u8; 64];
+    let mut lane = 0usize;
+    while lane < 4 {
+        let mut i = 0usize;
+        while i < 16 {
+            out[lane * 16 + i] = LLOYD_Q4_U8[i];
+            i += 1;
+        }
+        lane += 1;
+    }
+    out
+};
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f")]
+#[inline]
+unsafe fn hsum512(v: std::arch::x86_64::__m512i) -> i32 {
+    let mut lanes = [0i32; 16];
+    std::arch::x86_64::_mm512_storeu_si512(lanes.as_mut_ptr() as *mut _, v);
+    let mut s = 0i32;
+    let mut i = 0usize;
+    while i < 16 {
+        s += lanes[i];
+        i += 1;
+    }
+    s
+}
+
+macro_rules! join256_512 {
+    ($lo:expr, $hi:expr) => {
+        std::arch::x86_64::_mm512_inserti64x4(
+            std::arch::x86_64::_mm512_castsi256_si512($lo),
+            $hi,
+            1,
+        )
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+unsafe fn dot_q4_evex512_nt<const NT: usize>(
+    p: *const u8,
+    sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> [f32; Q4_MAX_BATCH] {
+    use flact_core::q4::LLOYD_Q4_U8_BIAS;
+    use std::arch::x86_64::*;
+
+    let lut = _mm512_loadu_si512(Q4_LUT_512.as_ptr() as *const _);
+    let maskf = _mm512_set1_epi8(0x0F);
+    let t0 = toks[0];
+    let t1 = if NT >= 2 { toks[1] } else { 0 };
+    let t2 = if NT >= 3 { toks[2] } else { 0 };
+    let t3 = if NT >= 4 { toks[3] } else { 0 };
+    let xp0 = xq.x_q4[t0].as_ptr();
+    let xp1 = xq.x_q4[t1].as_ptr();
+    let xp2 = xq.x_q4[t2].as_ptr();
+    let xp3 = xq.x_q4[t3].as_ptr();
+    let mut a0 = _mm512_setzero_si512();
+    let mut a1 = _mm512_setzero_si512();
+    let mut a2 = _mm512_setzero_si512();
+    let mut a3 = _mm512_setzero_si512();
+
+    let mut off = 0usize;
+    while off < FQE_Q4_ROW_BYTES {
+        let raw = _mm256_loadu_si256(p.add(off) as *const __m256i);
+        let raw_hi = _mm256_srli_epi16(raw, 4);
+        let idx = _mm512_and_si512(join256_512!(raw, raw_hi), maskf);
+        let w = _mm512_shuffle_epi8(lut, idx);
+        let xbase = off * 2;
+        let x0 = _mm512_loadu_si512(xp0.add(xbase) as *const _);
+        a0 = _mm512_dpbusd_epi32(a0, w, x0);
+        if NT >= 2 {
+            let x1 = _mm512_loadu_si512(xp1.add(xbase) as *const _);
+            a1 = _mm512_dpbusd_epi32(a1, w, x1);
+        }
+        if NT >= 3 {
+            let x2 = _mm512_loadu_si512(xp2.add(xbase) as *const _);
+            a2 = _mm512_dpbusd_epi32(a2, w, x2);
+        }
+        if NT >= 4 {
+            let x3 = _mm512_loadu_si512(xp3.add(xbase) as *const _);
+            a3 = _mm512_dpbusd_epi32(a3, w, x3);
+        }
+        off += 32;
+    }
+
+    let mut res = [0.0f32; Q4_MAX_BATCH];
+    let bx0 = LLOYD_Q4_U8_BIAS * xq.sum_x[t0];
+    res[t0] = ((hsum512(a0) - bx0) as f32) * (sc * xq.inv_sc[t0]);
+    if NT >= 2 {
+        let bx1 = LLOYD_Q4_U8_BIAS * xq.sum_x[t1];
+        res[t1] = ((hsum512(a1) - bx1) as f32) * (sc * xq.inv_sc[t1]);
+    }
+    if NT >= 3 {
+        let bx2 = LLOYD_Q4_U8_BIAS * xq.sum_x[t2];
+        res[t2] = ((hsum512(a2) - bx2) as f32) * (sc * xq.inv_sc[t2]);
+    }
+    if NT >= 4 {
+        let bx3 = LLOYD_Q4_U8_BIAS * xq.sum_x[t3];
+        res[t3] = ((hsum512(a3) - bx3) as f32) * (sc * xq.inv_sc[t3]);
+    }
+    res
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+#[inline]
+unsafe fn dot_q4_evex512_masked(
+    p: *const u8,
+    sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> [f32; Q4_MAX_BATCH] {
+    match toks.len() {
+        1 => dot_q4_evex512_nt::<1>(p, sc, xq, toks),
+        2 => dot_q4_evex512_nt::<2>(p, sc, xq, toks),
+        3 => dot_q4_evex512_nt::<3>(p, sc, xq, toks),
+        _ => dot_q4_evex512_nt::<4>(p, sc, xq, toks),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+unsafe fn dot_p23_evex512_nt<const Q3: bool, const NT: usize>(
+    b_ptr: *const u8,
+    l_ptr: *const u8,
+    sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> [f32; Q4_MAX_BATCH] {
+    use flact_core::q23::{LLOYD_Q3_U8_BIAS, PROG_BASE2_U8_BIAS};
+    use std::arch::x86_64::*;
+
+    let lut_arr = if Q3 { &P23_Q3_LUT_512 } else { &P23_Q2_LUT_512 };
+    let lut = _mm512_loadu_si512(lut_arr.as_ptr() as *const _);
+    let mask3 = _mm256_set1_epi8(0x03);
+    let mask6 = _mm256_set1_epi8(0x06);
+    let mask1 = _mm256_set1_epi8(0x01);
+    let maskc = _mm256_set1_epi8(0x0C);
+    let mask2 = _mm256_set1_epi8(0x02);
+
+    let t0 = toks[0];
+    let t1 = if NT >= 2 { toks[1] } else { 0 };
+    let t2 = if NT >= 3 { toks[2] } else { 0 };
+    let t3 = if NT >= 4 { toks[3] } else { 0 };
+    let xp0 = xq.x_p23[t0].as_ptr();
+    let xp1 = xq.x_p23[t1].as_ptr();
+    let xp2 = xq.x_p23[t2].as_ptr();
+    let xp3 = xq.x_p23[t3].as_ptr();
+    let mut a0 = _mm512_setzero_si512();
+    let mut a1 = _mm512_setzero_si512();
+    let mut a2 = _mm512_setzero_si512();
+    let mut a3 = _mm512_setzero_si512();
+
+    let mut off = 0usize;
+    while off < FQE_BASE2_ROW_BYTES {
+        let b = _mm256_loadu_si256(b_ptr.add(off) as *const __m256i);
+        let (c0, c1, c2, c3) = if Q3 {
+            let r = expand_lsb16_to_32(l_ptr.add(off >> 1));
+            let c0 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_add_epi8(b, b), mask6),
+                _mm256_and_si256(r, mask1),
+            );
+            let c1 = _mm256_or_si256(_mm256_and_si256(b, maskc), _mm256_and_si256(r, mask2));
+            let b_hi = _mm256_srli_epi16(b, 4);
+            let r_hi = _mm256_srli_epi16(r, 4);
+            let c2 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_add_epi8(b_hi, b_hi), mask6),
+                _mm256_and_si256(r_hi, mask1),
+            );
+            let c3 = _mm256_or_si256(
+                _mm256_and_si256(b_hi, maskc),
+                _mm256_and_si256(r_hi, mask2),
+            );
+            (c0, c1, c2, c3)
+        } else {
+            let b_hi = _mm256_srli_epi16(b, 4);
+            (
+                _mm256_and_si256(b, mask3),
+                _mm256_and_si256(b, maskc),
+                _mm256_and_si256(b_hi, mask3),
+                _mm256_and_si256(b_hi, maskc),
+            )
+        };
+        let wa = _mm512_shuffle_epi8(lut, join256_512!(c0, c1));
+        let wb = _mm512_shuffle_epi8(lut, join256_512!(c2, c3));
+        let xbase = off * 4;
+        let xa0 = _mm512_loadu_si512(xp0.add(xbase) as *const _);
+        let xb0 = _mm512_loadu_si512(xp0.add(xbase + 64) as *const _);
+        a0 = _mm512_dpbusd_epi32(a0, wa, xa0);
+        a0 = _mm512_dpbusd_epi32(a0, wb, xb0);
+        if NT >= 2 {
+            let xa1 = _mm512_loadu_si512(xp1.add(xbase) as *const _);
+            let xb1 = _mm512_loadu_si512(xp1.add(xbase + 64) as *const _);
+            a1 = _mm512_dpbusd_epi32(a1, wa, xa1);
+            a1 = _mm512_dpbusd_epi32(a1, wb, xb1);
+        }
+        if NT >= 3 {
+            let xa2 = _mm512_loadu_si512(xp2.add(xbase) as *const _);
+            let xb2 = _mm512_loadu_si512(xp2.add(xbase + 64) as *const _);
+            a2 = _mm512_dpbusd_epi32(a2, wa, xa2);
+            a2 = _mm512_dpbusd_epi32(a2, wb, xb2);
+        }
+        if NT >= 4 {
+            let xa3 = _mm512_loadu_si512(xp3.add(xbase) as *const _);
+            let xb3 = _mm512_loadu_si512(xp3.add(xbase + 64) as *const _);
+            a3 = _mm512_dpbusd_epi32(a3, wa, xa3);
+            a3 = _mm512_dpbusd_epi32(a3, wb, xb3);
+        }
+        off += 32;
+    }
+
+    let bias = if Q3 { LLOYD_Q3_U8_BIAS } else { PROG_BASE2_U8_BIAS };
+    let mut res = [0.0f32; Q4_MAX_BATCH];
+    res[t0] = ((hsum512(a0) - bias * xq.sum_x[t0]) as f32) * (sc * xq.inv_sc[t0]);
+    if NT >= 2 {
+        res[t1] = ((hsum512(a1) - bias * xq.sum_x[t1]) as f32) * (sc * xq.inv_sc[t1]);
+    }
+    if NT >= 3 {
+        res[t2] = ((hsum512(a2) - bias * xq.sum_x[t2]) as f32) * (sc * xq.inv_sc[t2]);
+    }
+    if NT >= 4 {
+        res[t3] = ((hsum512(a3) - bias * xq.sum_x[t3]) as f32) * (sc * xq.inv_sc[t3]);
+    }
+    res
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+#[inline]
+unsafe fn dot_p23_evex512_masked<const Q3: bool>(
+    b_ptr: *const u8,
+    l_ptr: *const u8,
+    sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> [f32; Q4_MAX_BATCH] {
+    match toks.len() {
+        1 => dot_p23_evex512_nt::<Q3, 1>(b_ptr, l_ptr, sc, xq, toks),
+        2 => dot_p23_evex512_nt::<Q3, 2>(b_ptr, l_ptr, sc, xq, toks),
+        3 => dot_p23_evex512_nt::<Q3, 3>(b_ptr, l_ptr, sc, xq, toks),
+        _ => dot_p23_evex512_nt::<Q3, 4>(b_ptr, l_ptr, sc, xq, toks),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+unsafe fn dot_pair_q4_evex512_nt<const NT: usize>(
+    gp: *const u8,
+    g_sc: f32,
+    up: *const u8,
+    u_sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> ([f32; Q4_MAX_BATCH], [f32; Q4_MAX_BATCH]) {
+    use flact_core::q4::LLOYD_Q4_U8_BIAS;
+    use std::arch::x86_64::*;
+    let lut = _mm512_loadu_si512(Q4_LUT_512.as_ptr() as *const _);
+    let maskf = _mm512_set1_epi8(0x0F);
+    let t0 = toks[0];
+    let t1 = if NT >= 2 { toks[1] } else { 0 };
+    let t2 = if NT >= 3 { toks[2] } else { 0 };
+    let t3 = if NT >= 4 { toks[3] } else { 0 };
+    let xp0 = xq.x_q4[t0].as_ptr();
+    let xp1 = xq.x_q4[t1].as_ptr();
+    let xp2 = xq.x_q4[t2].as_ptr();
+    let xp3 = xq.x_q4[t3].as_ptr();
+    let mut ga0 = _mm512_setzero_si512();
+    let mut ga1 = _mm512_setzero_si512();
+    let mut ga2 = _mm512_setzero_si512();
+    let mut ga3 = _mm512_setzero_si512();
+    let mut ua0 = _mm512_setzero_si512();
+    let mut ua1 = _mm512_setzero_si512();
+    let mut ua2 = _mm512_setzero_si512();
+    let mut ua3 = _mm512_setzero_si512();
+
+    let mut off = 0usize;
+    while off < FQE_Q4_ROW_BYTES {
+        let rg = _mm256_loadu_si256(gp.add(off) as *const __m256i);
+        let rg_hi = _mm256_srli_epi16(rg, 4);
+        let wg = _mm512_shuffle_epi8(
+            lut,
+            _mm512_and_si512(join256_512!(rg, rg_hi), maskf),
+        );
+        let ru = _mm256_loadu_si256(up.add(off) as *const __m256i);
+        let ru_hi = _mm256_srli_epi16(ru, 4);
+        let wu = _mm512_shuffle_epi8(
+            lut,
+            _mm512_and_si512(join256_512!(ru, ru_hi), maskf),
+        );
+        let xbase = off * 2;
+        macro_rules! mac_tok_q4_512 {
+            ($xp:expr, $ga:expr, $ua:expr) => {{
+                let x = _mm512_loadu_si512($xp.add(xbase) as *const _);
+                $ga = _mm512_dpbusd_epi32($ga, wg, x);
+                $ua = _mm512_dpbusd_epi32($ua, wu, x);
+            }};
+        }
+        mac_tok_q4_512!(xp0, ga0, ua0);
+        if NT >= 2 { mac_tok_q4_512!(xp1, ga1, ua1); }
+        if NT >= 3 { mac_tok_q4_512!(xp2, ga2, ua2); }
+        if NT >= 4 { mac_tok_q4_512!(xp3, ga3, ua3); }
+        off += 32;
+    }
+
+    let mut gres = [0.0f32; Q4_MAX_BATCH];
+    let mut ures = [0.0f32; Q4_MAX_BATCH];
+    let bx0 = LLOYD_Q4_U8_BIAS * xq.sum_x[t0];
+    gres[t0] = ((hsum512(ga0) - bx0) as f32) * (g_sc * xq.inv_sc[t0]);
+    ures[t0] = ((hsum512(ua0) - bx0) as f32) * (u_sc * xq.inv_sc[t0]);
+    if NT >= 2 {
+        let bx1 = LLOYD_Q4_U8_BIAS * xq.sum_x[t1];
+        gres[t1] = ((hsum512(ga1) - bx1) as f32) * (g_sc * xq.inv_sc[t1]);
+        ures[t1] = ((hsum512(ua1) - bx1) as f32) * (u_sc * xq.inv_sc[t1]);
+    }
+    if NT >= 3 {
+        let bx2 = LLOYD_Q4_U8_BIAS * xq.sum_x[t2];
+        gres[t2] = ((hsum512(ga2) - bx2) as f32) * (g_sc * xq.inv_sc[t2]);
+        ures[t2] = ((hsum512(ua2) - bx2) as f32) * (u_sc * xq.inv_sc[t2]);
+    }
+    if NT >= 4 {
+        let bx3 = LLOYD_Q4_U8_BIAS * xq.sum_x[t3];
+        gres[t3] = ((hsum512(ga3) - bx3) as f32) * (g_sc * xq.inv_sc[t3]);
+        ures[t3] = ((hsum512(ua3) - bx3) as f32) * (u_sc * xq.inv_sc[t3]);
+    }
+    (gres, ures)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+unsafe fn dot_pair_p23_evex512_nt<const Q3: bool, const NT: usize>(
+    gb_ptr: *const u8,
+    gl_ptr: *const u8,
+    g_sc: f32,
+    ub_ptr: *const u8,
+    ul_ptr: *const u8,
+    u_sc: f32,
+    xq: &Qwen4QuantInputBatch,
+    toks: &[usize],
+) -> ([f32; Q4_MAX_BATCH], [f32; Q4_MAX_BATCH]) {
+    use flact_core::q23::{LLOYD_Q3_U8_BIAS, PROG_BASE2_U8_BIAS};
+    use std::arch::x86_64::*;
+    let lut_arr = if Q3 { &P23_Q3_LUT_512 } else { &P23_Q2_LUT_512 };
+    let lut = _mm512_loadu_si512(lut_arr.as_ptr() as *const _);
+    let mask3 = _mm256_set1_epi8(0x03);
+    let mask6 = _mm256_set1_epi8(0x06);
+    let mask1 = _mm256_set1_epi8(0x01);
+    let maskc = _mm256_set1_epi8(0x0C);
+    let mask2 = _mm256_set1_epi8(0x02);
+    let t0 = toks[0];
+    let t1 = if NT >= 2 { toks[1] } else { 0 };
+    let t2 = if NT >= 3 { toks[2] } else { 0 };
+    let t3 = if NT >= 4 { toks[3] } else { 0 };
+    let xp0 = xq.x_p23[t0].as_ptr();
+    let xp1 = xq.x_p23[t1].as_ptr();
+    let xp2 = xq.x_p23[t2].as_ptr();
+    let xp3 = xq.x_p23[t3].as_ptr();
+    let mut ga0 = _mm512_setzero_si512();
+    let mut ga1 = _mm512_setzero_si512();
+    let mut ga2 = _mm512_setzero_si512();
+    let mut ga3 = _mm512_setzero_si512();
+    let mut ua0 = _mm512_setzero_si512();
+    let mut ua1 = _mm512_setzero_si512();
+    let mut ua2 = _mm512_setzero_si512();
+    let mut ua3 = _mm512_setzero_si512();
+
+    macro_rules! decode_p23_512 {
+        ($bp:expr, $lp:expr, $off:expr) => {{
+            let off = $off;
+            let b = _mm256_loadu_si256($bp.add(off) as *const __m256i);
+            let (c0, c1, c2, c3) = if Q3 {
+                let r = expand_lsb16_to_32($lp.add(off >> 1));
+                let c0 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_add_epi8(b, b), mask6),
+                    _mm256_and_si256(r, mask1),
+                );
+                let c1 = _mm256_or_si256(_mm256_and_si256(b, maskc), _mm256_and_si256(r, mask2));
+                let b_hi = _mm256_srli_epi16(b, 4);
+                let r_hi = _mm256_srli_epi16(r, 4);
+                let c2 = _mm256_or_si256(
+                    _mm256_and_si256(_mm256_add_epi8(b_hi, b_hi), mask6),
+                    _mm256_and_si256(r_hi, mask1),
+                );
+                let c3 = _mm256_or_si256(
+                    _mm256_and_si256(b_hi, maskc),
+                    _mm256_and_si256(r_hi, mask2),
+                );
+                (c0, c1, c2, c3)
+            } else {
+                let b_hi = _mm256_srli_epi16(b, 4);
+                (
+                    _mm256_and_si256(b, mask3),
+                    _mm256_and_si256(b, maskc),
+                    _mm256_and_si256(b_hi, mask3),
+                    _mm256_and_si256(b_hi, maskc),
+                )
+            };
+            (
+                _mm512_shuffle_epi8(lut, join256_512!(c0, c1)),
+                _mm512_shuffle_epi8(lut, join256_512!(c2, c3)),
+            )
+        }};
+    }
+
+    let mut off = 0usize;
+    while off < FQE_BASE2_ROW_BYTES {
+        let (wga, wgb) = decode_p23_512!(gb_ptr, gl_ptr, off);
+        let (wua, wub) = decode_p23_512!(ub_ptr, ul_ptr, off);
+        let xbase = off * 4;
+        macro_rules! mac_tok_p23_512 {
+            ($xp:expr, $ga:expr, $ua:expr) => {{
+                let xa = _mm512_loadu_si512($xp.add(xbase) as *const _);
+                let xb = _mm512_loadu_si512($xp.add(xbase + 64) as *const _);
+                $ga = _mm512_dpbusd_epi32($ga, wga, xa);
+                $ga = _mm512_dpbusd_epi32($ga, wgb, xb);
+                $ua = _mm512_dpbusd_epi32($ua, wua, xa);
+                $ua = _mm512_dpbusd_epi32($ua, wub, xb);
+            }};
+        }
+        mac_tok_p23_512!(xp0, ga0, ua0);
+        if NT >= 2 { mac_tok_p23_512!(xp1, ga1, ua1); }
+        if NT >= 3 { mac_tok_p23_512!(xp2, ga2, ua2); }
+        if NT >= 4 { mac_tok_p23_512!(xp3, ga3, ua3); }
+        off += 32;
+    }
+
+    let bias = if Q3 { LLOYD_Q3_U8_BIAS } else { PROG_BASE2_U8_BIAS };
+    let mut gres = [0.0f32; Q4_MAX_BATCH];
+    let mut ures = [0.0f32; Q4_MAX_BATCH];
+    let bx0 = bias * xq.sum_x[t0];
+    gres[t0] = ((hsum512(ga0) - bx0) as f32) * (g_sc * xq.inv_sc[t0]);
+    ures[t0] = ((hsum512(ua0) - bx0) as f32) * (u_sc * xq.inv_sc[t0]);
+    if NT >= 2 {
+        let bx1 = bias * xq.sum_x[t1];
+        gres[t1] = ((hsum512(ga1) - bx1) as f32) * (g_sc * xq.inv_sc[t1]);
+        ures[t1] = ((hsum512(ua1) - bx1) as f32) * (u_sc * xq.inv_sc[t1]);
+    }
+    if NT >= 3 {
+        let bx2 = bias * xq.sum_x[t2];
+        gres[t2] = ((hsum512(ga2) - bx2) as f32) * (g_sc * xq.inv_sc[t2]);
+        ures[t2] = ((hsum512(ua2) - bx2) as f32) * (u_sc * xq.inv_sc[t2]);
+    }
+    if NT >= 4 {
+        let bx3 = bias * xq.sum_x[t3];
+        gres[t3] = ((hsum512(ga3) - bx3) as f32) * (g_sc * xq.inv_sc[t3]);
+        ures[t3] = ((hsum512(ua3) - bx3) as f32) * (u_sc * xq.inv_sc[t3]);
+    }
+    (gres, ures)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flact_core::q23::{decode_row_q2_ref, decode_row_q3_ref, encode_row_prog23};
-    use flact_core::q4::{decode_row_q4_ref, encode_row_q4};
+    use flact_core::q23::{decode_row_q2_ref, decode_row_q3_ref, encode_row_prog23, LLOYD_Q3_U8, PROG_BASE2_U8};
+    use flact_core::q4::{decode_row_q4_ref, encode_row_q4, LLOYD_Q4_U8};
     use flact_core::wht::Rng;
 
     fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
@@ -5923,6 +6429,154 @@ mod tests {
             &pool, &mut scratch, &list, &xq, 0, 4, None, CpuColdBackend::Scalar, &mut y,
         );
         assert_eq!(y, before, "keep_k=0 must leave y unchanged");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn zmm512_available_for_test() -> bool {
+        let f = CpuIsaFeatures::detect();
+        f.avx2 && f.fma && f.avx512f && f.avx512_vnni && std::arch::is_x86_feature_detected!("avx512bw")
+    }
+
+    #[test]
+    fn simd_lut_constants_match_flact_core_tables() {
+        assert_eq!(Q23_Q2_LUT16[0..4], PROG_BASE2_U8);
+        for i in 0..8 { assert_eq!(Q23_Q3_LUT16[i], LLOYD_Q3_U8[i]); }
+        assert_eq!(Q23_Q2_ALT16[0], 0);
+        assert_eq!(Q23_Q2_ALT16[4], PROG_BASE2_U8[1]);
+        assert_eq!(Q23_Q2_ALT16[8], PROG_BASE2_U8[2]);
+        assert_eq!(Q23_Q2_ALT16[12], PROG_BASE2_U8[3]);
+        for i in 0..8 { assert_eq!(Q23_Q3_ALT16[i * 2], LLOYD_Q3_U8[i]); }
+        let q4_expected = [0u8, 6, 10, 13, 16, 19, 22, 25, 29, 32, 35, 38, 41, 44, 48, 54];
+        assert_eq!(LLOYD_Q4_U8, q4_expected);
+        for lane in 0..4 {
+            for i in 0..16 {
+                assert_eq!(Q4_LUT_512[lane * 16 + i], q4_expected[i]);
+            }
+        }
+        assert_eq!(flact_core::q23::PROG_BASE2_U8_BIAS, 13);
+        assert_eq!(flact_core::q23::LLOYD_Q3_U8_BIAS, 18);
+        assert_eq!(flact_core::q4::LLOYD_Q4_U8_BIAS, 27);
+    }
+
+    #[test]
+    fn evex512_dot_kernels_match_scalar_reference() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let required_evex512 = std::env::var("FLACT_TEST_REQUIRE_BACKEND")
+                .map(|s| s.trim().eq_ignore_ascii_case("evex512"))
+                .unwrap_or(false);
+            if !zmm512_available_for_test() {
+                if required_evex512 {
+                    panic!("required backend evex512 unavailable on this CPU (need avx512f+bw+vnni+avx2+fma)");
+                }
+                eprintln!("[evex512-dot] executed=[] skipped=[\"evex512\"] (missing AVX512F/BW/VNNI)");
+                return;
+            }
+            eprintln!("[evex512-dot] executed=[\"evex512\"] skipped=[]");
+
+            let mut seed: u64 = 0x5120_5120_ABCD_1234;
+            let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+            let mut x_i8 = [[0i8; Q4_HIDDEN]; Q4_MAX_BATCH];
+            let mut inv_sc = [0.0f32; Q4_MAX_BATCH];
+            for t in 0..Q4_MAX_BATCH {
+                inv_sc[t] = 0.011 * (t as f32 + 1.0);
+                for i in 0..Q4_HIDDEN { x_i8[t][i] = (next() >> 24) as i8; }
+            }
+            let xq = Qwen4QuantInputBatch::from_canonical_i8(&x_i8, &inv_sc);
+            let mut gb2 = vec![0u8; FQE_BASE2_ROW_BYTES];
+            let mut ub2 = vec![0u8; FQE_BASE2_ROW_BYTES];
+            let mut gl1 = vec![0u8; FQE_LSB1_ROW_BYTES];
+            let mut ul1 = vec![0u8; FQE_LSB1_ROW_BYTES];
+            let mut gq4 = vec![0u8; FQE_Q4_ROW_BYTES];
+            let mut uq4 = vec![0u8; FQE_Q4_ROW_BYTES];
+            for i in 0..gb2.len() { gb2[i] = (next() >> 32) as u8; ub2[i] = (next() >> 16) as u8; }
+            for i in 0..gl1.len() { gl1[i] = (next() >> 40) as u8; ul1[i] = (next() >> 8) as u8; }
+            for i in 0..gq4.len() { gq4[i] = (next() >> 17) as u8; uq4[i] = (next() >> 33) as u8; }
+            let g_sc = 0.0031f32;
+            let u_sc = 0.0042f32;
+            let gu_sc = 0.0057f32;
+            let check = |label: &str, got: [f32; Q4_MAX_BATCH], exp: [f32; Q4_MAX_BATCH], toks: &[usize]| {
+                for t in 0..Q4_MAX_BATCH {
+                    if !toks.contains(&t) {
+                        assert_eq!(got[t], 0.0, "{label} inactive token={t}");
+                        continue;
+                    }
+                    let tol = 2e-4 * (1.0 + exp[t].abs());
+                    assert!((got[t] - exp[t]).abs() <= tol,
+                        "{label} token={t} got={} exp={}", got[t], exp[t]);
+                }
+            };
+            let masks: [&[usize]; 6] = [&[0], &[2], &[3], &[3, 1], &[2, 0, 3], &[2, 0, 3, 1]];
+            for &q3 in &[false, true] {
+                for toks in masks {
+                    let (sg, su) = if q3 {
+                        (dot_p23_scalar_masked::<true>(&gb2, Some(&gl1), g_sc, &xq, toks),
+                         dot_p23_scalar_masked::<true>(&ub2, Some(&ul1), u_sc, &xq, toks))
+                    } else {
+                        (dot_p23_scalar_masked::<false>(&gb2, None, g_sc, &xq, toks),
+                         dot_p23_scalar_masked::<false>(&ub2, None, u_sc, &xq, toks))
+                    };
+                    let (gg, gu) = unsafe {
+                        if q3 {
+                            (dot_p23_evex512_masked::<true>(gb2.as_ptr(), gl1.as_ptr(), g_sc, &xq, toks),
+                             dot_p23_evex512_masked::<true>(ub2.as_ptr(), ul1.as_ptr(), u_sc, &xq, toks))
+                        } else {
+                            (dot_p23_evex512_masked::<false>(gb2.as_ptr(), std::ptr::null(), g_sc, &xq, toks),
+                             dot_p23_evex512_masked::<false>(ub2.as_ptr(), std::ptr::null(), u_sc, &xq, toks))
+                        }
+                    };
+                    check("evex512 p23 gate", gg, sg, toks);
+                    check("evex512 p23 up", gu, su, toks);
+                }
+            }
+            for toks in masks {
+                let sg = dot_q4_scalar_masked(&gq4, g_sc, &xq, toks);
+                let su = dot_q4_scalar_masked(&uq4, u_sc, &xq, toks);
+                let gg = unsafe { dot_q4_evex512_masked(gq4.as_ptr(), g_sc, &xq, toks) };
+                let gu = unsafe { dot_q4_evex512_masked(uq4.as_ptr(), u_sc, &xq, toks) };
+                check("evex512 q4 gate", gg, sg, toks);
+                check("evex512 q4 up", gu, su, toks);
+            }
+            macro_rules! check_pair512_p23 {
+                ($q3:literal, $nt:literal, $toks:expr) => {{
+                    let (sg, su) = (
+                        dot_p23_scalar_masked::<$q3>(&gb2, if $q3 { Some(&gl1) } else { None }, g_sc, &xq, $toks),
+                        dot_p23_scalar_masked::<$q3>(&ub2, if $q3 { Some(&ul1) } else { None }, u_sc, &xq, $toks),
+                    );
+                    let (g, u) = unsafe {
+                        dot_pair_p23_evex512_nt::<$q3, $nt>(
+                            gb2.as_ptr(), if $q3 { gl1.as_ptr() } else { std::ptr::null() }, g_sc,
+                            ub2.as_ptr(), if $q3 { ul1.as_ptr() } else { std::ptr::null() }, u_sc,
+                            &xq, $toks,
+                        )
+                    };
+                    check("evex512 pair p23 gate", g, sg, $toks);
+                    check("evex512 pair p23 up", u, su, $toks);
+                }};
+            }
+            macro_rules! check_pair512_q4 {
+                ($nt:literal, $toks:expr) => {{
+                    let (sg, su) = (
+                        dot_q4_scalar_masked(&gq4, gu_sc, &xq, $toks),
+                        dot_q4_scalar_masked(&uq4, u_sc, &xq, $toks),
+                    );
+                    let (g, u) = unsafe {
+                        dot_pair_q4_evex512_nt::<$nt>(gq4.as_ptr(), gu_sc, uq4.as_ptr(), u_sc, &xq, $toks)
+                    };
+                    check("evex512 pair q4 gate", g, sg, $toks);
+                    check("evex512 pair q4 up", u, su, $toks);
+                }};
+            }
+            let nt_toks: [&[usize]; 4] = [&[3], &[3, 1], &[2, 0, 3], &[2, 0, 3, 1]];
+            for toks in nt_toks {
+                match toks.len() {
+                    1 => { check_pair512_p23!(false, 1, toks); check_pair512_p23!(true, 1, toks); check_pair512_q4!(1, toks); }
+                    2 => { check_pair512_p23!(false, 2, toks); check_pair512_p23!(true, 2, toks); check_pair512_q4!(2, toks); }
+                    3 => { check_pair512_p23!(false, 3, toks); check_pair512_p23!(true, 3, toks); check_pair512_q4!(3, toks); }
+                    _ => { check_pair512_p23!(false, 4, toks); check_pair512_p23!(true, 4, toks); check_pair512_q4!(4, toks); }
+                }
+            }
+        }
     }
 
 }
