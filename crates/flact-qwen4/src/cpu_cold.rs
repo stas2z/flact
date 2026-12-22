@@ -6402,23 +6402,21 @@ mod tests {
         use std::time::Instant;
         #[cfg(target_arch = "x86_64")]
         fn scalar_stage3_p23_unpermute(
-            partials: &mut [f32],
+            partials: &[f32],
             nt: usize,
             batch: usize,
             y_rot_out: &mut [f32],
         ) {
             let stride_y = batch * Q4_HIDDEN;
-            for tid in 1..nt {
-                let src_off = tid * stride_y;
-                for i in 0..stride_y {
-                    partials[i] += partials[src_off + i];
-                }
-            }
             for t in 0..batch {
                 let base = t * Q4_HIDDEN;
                 let dst = &mut y_rot_out[base..base + Q4_HIDDEN];
                 for pos in 0..Q4_HIDDEN {
-                    dst[P23_SLOT_TO_CANON[pos] as usize] += partials[base + pos];
+                    let mut sum = partials[base + pos];
+                    for tid in 1..nt {
+                        sum += partials[tid * stride_y + base + pos];
+                    }
+                    dst[P23_SLOT_TO_CANON[pos] as usize] += sum;
                 }
             }
         }
@@ -6675,12 +6673,12 @@ mod tests {
                 ),
             };
             if stage3_ok {
-                let mut partials = vec![0.0f32; 12 * batch * Q4_HIDDEN];
+                let partials = vec![0.0f32; 12 * batch * Q4_HIDDEN];
                 let t_s3 = Instant::now();
                 for _ in 0..320 {
                     match backend {
                         CpuColdBackend::Scalar => {
-                            scalar_stage3_p23_unpermute(&mut partials, 12, batch, &mut y);
+                            scalar_stage3_p23_unpermute(&partials, 12, batch, &mut y);
                         }
                         CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => unsafe {
                             stage3_reduce_unpermute_p23_avx2(&partials, 12, batch, &mut y);
