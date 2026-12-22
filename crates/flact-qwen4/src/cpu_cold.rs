@@ -3118,7 +3118,7 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
     y_rot_out: &mut [f32],
 ) {
     let backend = resolve_cpu_cold_backend();
-    run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+    run_qwen4_cold_experts_masked_add_impl(
         pool,
         scratch,
         experts,
@@ -4886,6 +4886,27 @@ mod tests {
     }
 
     #[cfg(target_arch = "x86_64")]
+    unsafe fn pair_p23_scalar_nt1(
+        gb_ptr: *const u8,
+        gl_ptr: *const u8,
+        g_sc: f32,
+        ub_ptr: *const u8,
+        ul_ptr: *const u8,
+        u_sc: f32,
+        xq: &Qwen4QuantInputBatch,
+        toks: &[usize],
+    ) -> ([f32; Q4_MAX_BATCH], [f32; Q4_MAX_BATCH]) {
+        let gb = std::slice::from_raw_parts(gb_ptr, FQE_BASE2_ROW_BYTES);
+        let gl = std::slice::from_raw_parts(gl_ptr, FQE_LSB1_ROW_BYTES);
+        let ub = std::slice::from_raw_parts(ub_ptr, FQE_BASE2_ROW_BYTES);
+        let ul = std::slice::from_raw_parts(ul_ptr, FQE_LSB1_ROW_BYTES);
+        (
+            dot_p23_scalar_masked::<true>(gb, Some(gl), g_sc, xq, toks),
+            dot_p23_scalar_masked::<true>(ub, Some(ul), u_sc, xq, toks),
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
     fn eval_q4_masked(
         backend: CpuColdBackend,
         p: &[u8],
@@ -5462,6 +5483,14 @@ mod tests {
     #[ignore]
     fn bench_cpu_cold_ddr5_breakdown() {
         use std::time::Instant;
+        let requested = std::env::var(CpuColdBackend::ENV_VAR).unwrap_or_else(|_| "auto".into());
+        let features = CpuIsaFeatures::detect();
+        let backend = resolve_cpu_cold_backend();
+        println!(
+            "[BENCH CONFIG] requested={} resolved={} threads_env={:?} features={:?}",
+            requested, backend.name(), std::env::var("FLACT_CPU_BACKEND").ok(), features
+        );
+
         // Allocate 160 distinct Q3 experts (~191 MB >> 24 MB L3) to force 100% cold DDR5 reads!
         let n_pool_exps = 160usize;
         let (b2_0, l1_0, _) = build_synthetic_fqe_expert(0x1234_5678);
@@ -5493,7 +5522,7 @@ mod tests {
 
         for &nt in &[6usize, 8, 10, 12] {
             let pool = CpuSpinPool::new(nt);
-            // Warm up pool
+            // Warm up pool (backend already resolved and validated once).
             for l in 0..32 {
                 let mut exps = Vec::with_capacity(5);
                 for k in 0..5 {
@@ -5505,8 +5534,8 @@ mod tests {
                     ));
                 }
                 y.fill(0.0);
-                run_qwen4_cold_experts_masked_add_with_scratch(
-                    &pool, &mut scratch, &exps, &xq, 512, nt, None, &mut y,
+                run_qwen4_cold_experts_masked_add_impl(
+                    &pool, &mut scratch, &exps, &xq, 512, nt, None, backend, &mut y,
                 );
             }
 
@@ -5525,8 +5554,8 @@ mod tests {
                         ));
                     }
                     y.fill(0.0);
-                    run_qwen4_cold_experts_masked_add_with_scratch(
-                        &pool, &mut scratch, &exps, &xq, 512, nt, None, &mut y,
+                    run_qwen4_cold_experts_masked_add_impl(
+                        &pool, &mut scratch, &exps, &xq, 512, nt, None, backend, &mut y,
                     );
                 }
             }
@@ -5535,10 +5564,8 @@ mod tests {
             let us_per_exp = us_total / total_exps;
             let gb_s = (FQE_Q3_EXPERT_BYTES as f64) / (us_per_exp * 1e3);
             println!(
-                "[BENCH k=512 B=4 5exp/L] nt={nt:2} | {:.2} ms/160exp | {:5.1} us/exp | {:5.2} GB/s",
-                us_per_exp * 160.0 / 1000.0,
-                us_per_exp,
-                gb_s
+                "[BENCH backend={} stage=dense k=512 format=Q3 NT=4 threads={} kernel={} ] {:.2} ms/160exp | {:5.1} us/exp | {:5.2} GB/s",
+                backend.name(), nt, backend.name(), us_per_exp * 160.0 / 1000.0, us_per_exp, gb_s
             );
 
             // Also measure with 200us inter-layer gap (simulating GPU wait -> futex sleep/wake!)
@@ -5556,24 +5583,31 @@ mod tests {
                 }
                 y.fill(0.0);
                 let tl = Instant::now();
-                run_qwen4_cold_experts_masked_add_with_scratch(
-                    &pool, &mut scratch, &exps, &xq, 512, nt, None, &mut y,
+                run_qwen4_cold_experts_masked_add_impl(
+                    &pool, &mut scratch, &exps, &xq, 512, nt, None, backend, &mut y,
                 );
                 cold_sum_us += tl.elapsed().as_secs_f64() * 1e6;
             }
             let us_gap = cold_sum_us / (n_pool_exps as f64);
             let gb_gap = (FQE_Q3_EXPERT_BYTES as f64) / (us_gap * 1e3);
             println!(
-                "[BENCH k=512 +200us gap] nt={nt:2} | {:.2} ms/160exp | {:5.1} us/exp | {:5.2} GB/s",
-                us_gap * 160.0 / 1000.0,
-                us_gap,
-                gb_gap
+                "[BENCH backend={} stage=dense-gap k=512 format=Q3 NT=4 threads={} kernel={} ] {:.2} ms/160exp | {:5.1} us/exp | {:5.2} GB/s",
+                backend.name(), nt, backend.name(), us_gap * 160.0 / 1000.0, us_gap, gb_gap
             );
         }
 
-        // Also isolate pure dot_pair vs pure axpy vs Stage 3 on single-thread & 12-thread!
+        // Isolated stages: dispatch dot by actual backend outside the row loop; report kernel/config.
         #[cfg(target_arch = "x86_64")]
-        if CpuColdBackend::Vex256.supports(CpuIsaFeatures::detect()) {
+        {
+            type PairP23Fn = unsafe fn(
+                *const u8, *const u8, f32, *const u8, *const u8, f32,
+                &Qwen4QuantInputBatch, &[usize],
+            ) -> ([f32; Q4_MAX_BATCH], [f32; Q4_MAX_BATCH]);
+            let (pair_fn, dot_kernel): (PairP23Fn, &str) = match backend {
+                CpuColdBackend::Scalar => (pair_p23_scalar_nt1, "scalar"),
+                CpuColdBackend::Vex256 => (dot_pair_p23_vnni_nt::<true, 1>, "vex256"),
+                CpuColdBackend::Evex256 => (dot_pair_p23_evex_nt::<true, 1>, "evex256"),
+            };
             let pool12 = CpuSpinPool::new(12);
             let t_dot = Instant::now();
             for l in 0..32 {
@@ -5596,15 +5630,10 @@ mod tests {
                             let (ub, _) = Qwen4ColdExpertView::base2_neuron(&b_ref[ei], j);
                             let (ul, _) = Qwen4ColdExpertView::lsb1_neuron(&l_ref[ei], j);
                             let (g, u) = unsafe {
-                                dot_pair_p23_vnni_nt::<true, 1>(
-                                    gb.as_ptr(),
-                                    gl.as_ptr(),
-                                    1.0,
-                                    ub.as_ptr(),
-                                    ul.as_ptr(),
-                                    1.0,
-                                    &xq,
-                                    toks,
+                                pair_fn(
+                                    gb.as_ptr(), gl.as_ptr(), 1.0,
+                                    ub.as_ptr(), ul.as_ptr(), 1.0,
+                                    &xq, toks,
                                 )
                             };
                             sink += g[0] + u[0];
@@ -5614,65 +5643,154 @@ mod tests {
                 });
             }
             let us_dot = t_dot.elapsed().as_secs_f64() * 1e6 / 160.0;
-            // Gate+Up bytes = 2/3 of 1.196 MB = 786 KB
             println!(
-                "[ISOLATED 12T NT=1] Gate+Up dot_pair ONLY: {:5.1} us/exp ({:5.2} GB/s)",
-                us_dot,
-                (512.0 * 1536.0) / (us_dot * 1e3)
+                "[ISOLATED backend={} stage=gate_up_dot kernel={} format=Q3 NT=1 threads=12] {:5.1} us/exp ({:5.2} GB/s)",
+                backend.name(), dot_kernel, us_dot, (512.0 * 1536.0) / (us_dot * 1e3)
             );
 
-            let t_axpy = Instant::now();
-            let mut partials = vec![0.0f32; 12 * batch * Q4_HIDDEN];
-            let p_base = partials.as_mut_ptr() as usize;
-            for l in 0..32 {
-                let b_ref = &b2_pool[l * 5..l * 5 + 5];
-                let l_ref = &l1_pool[l * 5..l * 5 + 5];
-                let next = AtomicUsize::new(0);
-                pool12.run(12, &|tid, _| {
-                    let lp = unsafe { (p_base as *mut f32).add(tid * batch * Q4_HIDDEN) };
-                    let toks = &[0usize];
-                    let coeffs = [0.5f32, 0.0, 0.0, 0.0];
-                    loop {
-                        let g0 = next.fetch_add(16, Ordering::Relaxed);
-                        if g0 >= 5 * 512 {
-                            break;
-                        }
-                        let ei = g0 / 512;
-                        let j0 = g0 % 512;
-                        for j in j0..j0 + 16 {
-                            let (_, db) = Qwen4ColdExpertView::base2_neuron(&b_ref[ei], j);
-                            let (_, dl) = Qwen4ColdExpertView::lsb1_neuron(&l_ref[ei], j);
-                            unsafe {
-                                axpy_p23_f32_one_nt::<true, 1>(
-                                    db.as_ptr(),
-                                    dl.as_ptr(),
-                                    coeffs,
-                                    toks,
-                                    lp,
-                                );
+            // Down is AVX2+FMA in this revision (Milestone I); skip if that ISA is unavailable.
+            let down_ok = features.avx2 && features.fma;
+            if down_ok {
+                let t_axpy = Instant::now();
+                let mut partials = vec![0.0f32; 12 * batch * Q4_HIDDEN];
+                let p_base = partials.as_mut_ptr() as usize;
+                for l in 0..32 {
+                    let b_ref = &b2_pool[l * 5..l * 5 + 5];
+                    let l_ref = &l1_pool[l * 5..l * 5 + 5];
+                    let next = AtomicUsize::new(0);
+                    pool12.run(12, &|tid, _| {
+                        let lp = unsafe { (p_base as *mut f32).add(tid * batch * Q4_HIDDEN) };
+                        let toks = &[0usize];
+                        let coeffs = [0.5f32, 0.0, 0.0, 0.0];
+                        loop {
+                            let g0 = next.fetch_add(16, Ordering::Relaxed);
+                            if g0 >= 5 * 512 {
+                                break;
+                            }
+                            let ei = g0 / 512;
+                            let j0 = g0 % 512;
+                            for j in j0..j0 + 16 {
+                                let (_, db) = Qwen4ColdExpertView::base2_neuron(&b_ref[ei], j);
+                                let (_, dl) = Qwen4ColdExpertView::lsb1_neuron(&l_ref[ei], j);
+                                unsafe {
+                                    axpy_p23_f32_one_nt::<true, 1>(
+                                        db.as_ptr(), dl.as_ptr(), coeffs, toks, lp,
+                                    );
+                                }
                             }
                         }
-                    }
-                });
-            }
-            let us_axpy = t_axpy.elapsed().as_secs_f64() * 1e6 / 160.0;
-            println!(
-                "[ISOLATED 12T NT=1] Down axpy ONLY:        {:5.1} us/exp ({:5.2} GB/s)",
-                us_axpy,
-                (512.0 * 768.0) / (us_axpy * 1e3)
-            );
-
-            // Stage 3 ONLY (32 layers)
-            let t_s3 = Instant::now();
-            for _ in 0..320 {
-                unsafe {
-                    stage3_reduce_unpermute_p23_avx2(&partials, 12, batch, &mut y);
+                    });
                 }
+                let us_axpy = t_axpy.elapsed().as_secs_f64() * 1e6 / 160.0;
+                println!(
+                    "[ISOLATED backend={} stage=down kernel=avx2_fma format=Q3 NT=1 threads=12] {:5.1} us/exp ({:5.2} GB/s)",
+                    backend.name(), us_axpy, (512.0 * 768.0) / (us_axpy * 1e3)
+                );
+            } else {
+                println!(
+                    "[ISOLATED backend={} stage=down SKIP missing=avx2/fma]",
+                    backend.name()
+                );
             }
-            let us_s3 = t_s3.elapsed().as_secs_f64() * 1e6 / 320.0;
-            println!("[ISOLATED Stage 3 AVX2 12T B=4]: {:5.2} us/layer", us_s3);
+
+            // Stage 3: AVX2 for Milestone I; use the actual available kernel.
+            if features.avx2 {
+                let partials = vec![0.0f32; 12 * batch * Q4_HIDDEN];
+                let t_s3 = Instant::now();
+                for _ in 0..320 {
+                    unsafe {
+                        stage3_reduce_unpermute_p23_avx2(&partials, 12, batch, &mut y);
+                    }
+                }
+                let us_s3 = t_s3.elapsed().as_secs_f64() * 1e6 / 320.0;
+                println!(
+                    "[ISOLATED backend={} stage=stage3 kernel=avx2 format=Q3 NT=4 threads=12 B=4] {:5.2} us/layer",
+                    backend.name(), us_s3
+                );
+            } else {
+                println!(
+                    "[ISOLATED backend={} stage=stage3 SKIP missing=avx2]",
+                    backend.name()
+                );
+            }
         }
     }
+
+    #[test]
+    fn cold_backend_compact_workload_control() {
+        #[cfg(target_arch = "x86_64")]
+        let backends = {
+            let (b, executed, skipped) = simd_backends_for_test();
+            eprintln!("[compact-workload] executed={executed:?} skipped={skipped:?}");
+            b
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let backends = vec![CpuColdBackend::Scalar];
+
+        let (b2, l1, q4) = build_synthetic_fqe_expert(0xC0DE_5120);
+        let pool = CpuSpinPool::new(2);
+        let mut scratch = Qwen4CpuScratch::new();
+        let batch = 2usize;
+        let mut x_i8 = [[0i8; Q4_HIDDEN]; Q4_MAX_BATCH];
+        let mut inv_sc = [0.0f32; Q4_MAX_BATCH];
+        let mut rng = Rng::new(0x5151_2026);
+        for t in 0..batch {
+            inv_sc[t] = 0.01 * (t as f32 + 1.0);
+            for i in 0..Q4_HIDDEN {
+                x_i8[t][i] = ((rng.next_f32() * 254.0).round() as i32 - 127).clamp(-127, 127) as i8;
+            }
+        }
+        let xq = Qwen4QuantInputBatch::from_canonical_i8(&x_i8[..batch], &inv_sc[..batch]);
+        let views = [
+            (Qwen4ColdExpertView::Q2(&b2), 0b10u8, [0.21f32, 0.0, 0.0, 0.0]),
+            (Qwen4ColdExpertView::Q3(&b2, &l1), 0b01u8, [0.0, 0.33, 0.0, 0.0]),
+            (Qwen4ColdExpertView::Q4(&q4), 0b11u8, [0.17f32, 0.23, 0.0, 0.0]),
+        ];
+        let mut refs = Vec::new();
+        for keep_k in [Q4_MOE_INTER, Q4_DEFAULT_KEEP_K] {
+            let mut y_ref = vec![0.125f32; batch * Q4_HIDDEN];
+            run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                &pool, &mut scratch, &views, &xq, keep_k, 2, None,
+                CpuColdBackend::Scalar, &mut y_ref,
+            );
+            refs.push((keep_k, y_ref));
+        }
+        for &backend in &backends {
+            for (keep_k, y_ref) in &refs {
+                let mut y = vec![0.125f32; batch * Q4_HIDDEN];
+                run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                    &pool, &mut scratch, &views, &xq, *keep_k, 2, None, backend, &mut y,
+                );
+                let max_diff = y.iter().zip(y_ref.iter())
+                    .map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+                eprintln!(
+                    "[compact-workload] backend={} stage={} kernel={} format=Q2+Q3+Q4 NT=2 threads=2 keep_k={} max_diff={:e}",
+                    backend.name(),
+                    if *keep_k == Q4_MOE_INTER { "dense" } else { "sparse" },
+                    backend.name(),
+                    keep_k, max_diff
+                );
+                assert!(max_diff < 1e-4,
+                    "compact workload backend={} keep_k={} max_diff={max_diff}",
+                    backend.name(), keep_k);
+            }
+        }
+        // Also exercise the environment-resolved public entry point exactly once.
+        let mut y_env = vec![0.125f32; batch * Q4_HIDDEN];
+        run_qwen4_cold_experts_masked_add_with_scratch(
+            &pool, &mut scratch, &views, &xq, Q4_DEFAULT_KEEP_K, 2, None, &mut y_env,
+        );
+        let resolved = resolve_cpu_cold_backend();
+        let y_ref_sparse = &refs[1].1;
+        let max_diff = y_env.iter().zip(y_ref_sparse.iter())
+            .map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!(
+            "[compact-workload] env-resolved backend={} stage=sparse kernel={} max_diff={:e}",
+            resolved.name(), resolved.name(), max_diff
+        );
+        assert!(max_diff < 1e-4, "env-resolved backend max_diff={max_diff}");
+    }
+
     #[test]
     fn backend_selection_synthetic_features() {
         let zen4 = CpuIsaFeatures {
