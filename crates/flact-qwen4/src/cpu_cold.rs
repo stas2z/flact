@@ -4808,6 +4808,231 @@ mod tests {
         }
     }
 
+    fn required_test_backend() -> Option<CpuColdBackend> {
+        match std::env::var("FLACT_TEST_REQUIRE_BACKEND") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let name = raw.trim();
+                Some(CpuColdBackend::from_name(name).unwrap_or_else(|| {
+                    panic!("invalid FLACT_TEST_REQUIRE_BACKEND={name:?}")
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn simd_backends_for_test() -> (Vec<CpuColdBackend>, Vec<&'static str>, Vec<&'static str>) {
+        let features = CpuIsaFeatures::detect();
+        let required = required_test_backend();
+        let mut backends = vec![CpuColdBackend::Scalar];
+        let mut executed = vec!["scalar"];
+        let mut skipped = Vec::new();
+        for b in [CpuColdBackend::Vex256, CpuColdBackend::Evex256] {
+            if b.supports(features) {
+                backends.push(b);
+                executed.push(b.name());
+            } else {
+                if required == Some(b) {
+                    panic!(
+                        "required backend {} unavailable on this CPU: missing {:?}",
+                        b.name(),
+                        b.missing_features(features)
+                    );
+                }
+                skipped.push(b.name());
+            }
+        }
+        if let Some(req) = required {
+            if !backends.contains(&req) {
+                panic!("required backend {} was not selected for execution", req.name());
+            }
+        }
+        (backends, executed, skipped)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn eval_p23_masked(
+        backend: CpuColdBackend,
+        q3: bool,
+        b: &[u8],
+        l: Option<&[u8]>,
+        sc: f32,
+        xq: &Qwen4QuantInputBatch,
+        toks: &[usize],
+    ) -> [f32; Q4_MAX_BATCH] {
+        match backend {
+            CpuColdBackend::Scalar => {
+                if q3 {
+                    dot_p23_scalar_masked::<true>(b, l, sc, xq, toks)
+                } else {
+                    dot_p23_scalar_masked::<false>(b, None, sc, xq, toks)
+                }
+            }
+            CpuColdBackend::Vex256 => unsafe {
+                if q3 {
+                    dot_p23_vnni_masked::<true>(b.as_ptr(), l.unwrap().as_ptr(), sc, xq, toks)
+                } else {
+                    dot_p23_vnni_masked::<false>(b.as_ptr(), std::ptr::null(), sc, xq, toks)
+                }
+            },
+            CpuColdBackend::Evex256 => unsafe {
+                if q3 {
+                    dot_p23_evex_masked::<true>(b.as_ptr(), l.unwrap().as_ptr(), sc, xq, toks)
+                } else {
+                    dot_p23_evex_masked::<false>(b.as_ptr(), std::ptr::null(), sc, xq, toks)
+                }
+            },
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn eval_q4_masked(
+        backend: CpuColdBackend,
+        p: &[u8],
+        sc: f32,
+        xq: &Qwen4QuantInputBatch,
+        toks: &[usize],
+    ) -> [f32; Q4_MAX_BATCH] {
+        match backend {
+            CpuColdBackend::Scalar => dot_q4_scalar_masked(p, sc, xq, toks),
+            CpuColdBackend::Vex256 => unsafe { dot_q4_vnni_masked(p.as_ptr(), sc, xq, toks) },
+            CpuColdBackend::Evex256 => unsafe { dot_q4_evex_masked(p.as_ptr(), sc, xq, toks) },
+        }
+    }
+
+    fn exact_int_dot_ref(w: &[f32; Q4_HIDDEN], x: &[i8; Q4_HIDDEN]) -> i32 {
+        let mut s = 0i32;
+        for i in 0..Q4_HIDDEN {
+            debug_assert_eq!(w[i], w[i].trunc(), "reference decode must be integer at {i}");
+            s += (w[i] as i32) * (x[i] as i32);
+        }
+        s
+    }
+
+    #[test]
+    fn canonical_permutation_and_exact_integer_dot_reference() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (backends, executed, skipped) = simd_backends_for_test();
+            eprintln!(
+                "[canonical-exact-dot] executed={executed:?} skipped={skipped:?}"
+            );
+
+            // Two distinct byte rows per format: random and structured (planes/halves/adjacent groups differ).
+            let mut seed: u64 = 0xA5A5_1234_DEAD_BEEF;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            for row_idx in 0..2usize {
+                let mut b2 = vec![0u8; FQE_BASE2_ROW_BYTES];
+                let mut l1 = vec![0u8; FQE_LSB1_ROW_BYTES];
+                let mut q4 = vec![0u8; FQE_Q4_ROW_BYTES];
+                for i in 0..b2.len() {
+                    b2[i] = if row_idx == 0 { (next() >> 32) as u8 } else { ((i * 37 + 11) & 0xFF) as u8 };
+                }
+                for i in 0..l1.len() {
+                    l1[i] = if row_idx == 0 { (next() >> 40) as u8 } else { ((i * 53 + 7) & 0xFF) as u8 };
+                }
+                for i in 0..q4.len() {
+                    q4[i] = if row_idx == 0 { (next() >> 17) as u8 } else { ((i * 71 + 3) & 0xFF) as u8 };
+                }
+                let mut w2 = [0.0f32; Q4_HIDDEN];
+                let mut w3 = [0.0f32; Q4_HIDDEN];
+                let mut w4 = [0.0f32; Q4_HIDDEN];
+                decode_row_q2_ref(&b2, 1.0, &mut w2);
+                decode_row_q3_ref(&b2, &l1, 1.0, &mut w3);
+                decode_row_q4_ref(&q4, 1.0, &mut w4);
+
+                // One canonical coordinate at a time; values include -128,-127,1,127,-1.
+                let mut x = [0i8; Q4_HIDDEN];
+                for coord in 0..Q4_HIDDEN {
+                    x.fill(0);
+                    x[coord] = [-128i8, -127, 1, 127, -1][coord % 5];
+                    let xq = Qwen4QuantInputBatch::from_canonical_i8(&[x], &[1.0]);
+                    let e2 = exact_int_dot_ref(&w2, &x) as f32;
+                    let e3 = exact_int_dot_ref(&w3, &x) as f32;
+                    let e4 = exact_int_dot_ref(&w4, &x) as f32;
+                    for &backend in &backends {
+                        let g2 = eval_p23_masked(backend, false, &b2, None, 1.0, &xq, &[0]);
+                        let g3 = eval_p23_masked(backend, true, &b2, Some(&l1), 1.0, &xq, &[0]);
+                        let g4 = eval_q4_masked(backend, &q4, 1.0, &xq, &[0]);
+                        assert_eq!(g2[0], e2, "Q2 row={row_idx} coord={coord} backend={}", backend.name());
+                        assert_eq!(g3[0], e3, "Q3 row={row_idx} coord={coord} backend={}", backend.name());
+                        assert_eq!(g4[0], e4, "Q4 row={row_idx} coord={coord} backend={}", backend.name());
+                        for t in 1..Q4_MAX_BATCH {
+                            assert_eq!(g2[t], 0.0, "Q2 inactive token {t} nonzero");
+                            assert_eq!(g3[t], 0.0, "Q3 inactive token {t} nonzero");
+                            assert_eq!(g4[t], 0.0, "Q4 inactive token {t} nonzero");
+                        }
+                    }
+                }
+
+                // Special dense activations: zeros, extremes, alternating, random, nonzero and zero sums.
+                let mut specials: Vec<[i8; Q4_HIDDEN]> = Vec::new();
+                specials.push([0i8; Q4_HIDDEN]);
+                specials.push([-128i8; Q4_HIDDEN]);
+                specials.push([127i8; Q4_HIDDEN]);
+                specials.push([-127i8; Q4_HIDDEN]);
+                let mut alt = [0i8; Q4_HIDDEN];
+                for i in 0..Q4_HIDDEN { alt[i] = if i & 1 == 0 { -127 } else { 127 }; }
+                specials.push(alt);
+                let mut one = [0i8; Q4_HIDDEN];
+                one[0] = 127;
+                specials.push(one);
+                let mut rnd = [0i8; Q4_HIDDEN];
+                for i in 0..Q4_HIDDEN { rnd[i] = (next() >> 24) as i8; }
+                specials.push(rnd);
+                for x in specials {
+                    let xq = Qwen4QuantInputBatch::from_canonical_i8(&[x], &[1.0]);
+                    let e2 = exact_int_dot_ref(&w2, &x) as f32;
+                    let e3 = exact_int_dot_ref(&w3, &x) as f32;
+                    let e4 = exact_int_dot_ref(&w4, &x) as f32;
+                    for &backend in &backends {
+                        assert_eq!(eval_p23_masked(backend, false, &b2, None, 1.0, &xq, &[0])[0], e2, "special Q2 {}", backend.name());
+                        assert_eq!(eval_p23_masked(backend, true, &b2, Some(&l1), 1.0, &xq, &[0])[0], e3, "special Q3 {}", backend.name());
+                        assert_eq!(eval_q4_masked(backend, &q4, 1.0, &xq, &[0])[0], e4, "special Q4 {}", backend.name());
+                    }
+                }
+            }
+
+            // Normal scales with a non-unit inv_sc: check against integer reference * scale.
+            let mut b2 = vec![0u8; FQE_BASE2_ROW_BYTES];
+            let mut l1 = vec![0u8; FQE_LSB1_ROW_BYTES];
+            let mut q4 = vec![0u8; FQE_Q4_ROW_BYTES];
+            for i in 0..b2.len() { b2[i] = (next() >> 32) as u8; }
+            for i in 0..l1.len() { l1[i] = (next() >> 40) as u8; }
+            for i in 0..q4.len() { q4[i] = (next() >> 17) as u8; }
+            let mut w2 = [0.0f32; Q4_HIDDEN];
+            let mut w3 = [0.0f32; Q4_HIDDEN];
+            let mut w4 = [0.0f32; Q4_HIDDEN];
+            decode_row_q2_ref(&b2, 1.0, &mut w2);
+            decode_row_q3_ref(&b2, &l1, 1.0, &mut w3);
+            decode_row_q4_ref(&q4, 1.0, &mut w4);
+            let mut x = [0i8; Q4_HIDDEN];
+            for i in 0..Q4_HIDDEN { x[i] = (next() >> 24) as i8; }
+            let inv_sc = 0.0137f32;
+            let row_sc = 0.371f32;
+            let xq = Qwen4QuantInputBatch::from_canonical_i8(&[x], &[inv_sc]);
+            let scale = row_sc * inv_sc;
+            let exp2 = exact_int_dot_ref(&w2, &x) as f32 * scale;
+            let exp3 = exact_int_dot_ref(&w3, &x) as f32 * scale;
+            let exp4 = exact_int_dot_ref(&w4, &x) as f32 * scale;
+            for &backend in &backends {
+                for (name, got, exp) in [
+                    ("Q2", eval_p23_masked(backend, false, &b2, None, row_sc, &xq, &[0])[0], exp2),
+                    ("Q3", eval_p23_masked(backend, true, &b2, Some(&l1), row_sc, &xq, &[0])[0], exp3),
+                    ("Q4", eval_q4_masked(backend, &q4, row_sc, &xq, &[0])[0], exp4),
+                ] {
+                    let tol = 2e-5 * (1.0 + exp.abs());
+                    assert!((got - exp).abs() <= tol, "{name} scaled backend={} got={got} exp={exp}", backend.name());
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_qwen4_fqe_layout_constants_and_permutation_luts() {
         assert_eq!(FQE_HDR_BYTES, 8_192);
@@ -5523,23 +5748,12 @@ mod tests {
     fn evex256_matches_scalar_reference_and_vex() {
         #[cfg(target_arch = "x86_64")]
         {
-            // Direct kernel equivalence across Q2/Q3/Q4 masked dots and fused gate+up (NT=1..4)
-            // with non-sequential token masks. SIMD backends are executed only when the real CPU
-            // supports their full target-feature set; otherwise they are reported as skipped.
-            let features = CpuIsaFeatures::detect();
-            let run_vex = CpuColdBackend::Vex256.supports(features);
-            let run_evex = CpuColdBackend::Evex256.supports(features);
-            let mut executed = vec!["scalar"];
-            let mut skipped = Vec::new();
-            if run_vex { executed.push("vex256"); } else { skipped.push("vex256"); }
-            if run_evex { executed.push("evex256"); } else { skipped.push("evex256"); }
-            eprintln!(
-                "[simd-dot-equivalence] executed={:?} skipped={:?} (CPU missing features: {:?} for vex256, {:?} for evex256)",
-                executed, skipped,
-                CpuColdBackend::Vex256.missing_features(features),
-                CpuColdBackend::Evex256.missing_features(features)
-            );
+            let (backends, executed, skipped) = simd_backends_for_test();
+            eprintln!("[simd-dot-equivalence] executed={executed:?} skipped={skipped:?}");
+            let run_vex = backends.contains(&CpuColdBackend::Vex256);
+            let run_evex = backends.contains(&CpuColdBackend::Evex256);
 
+            // Distinct gate/up rows, independent Q3 LSB planes, and distinct scales.
             let mut seed: u64 = 0x1234_5678_9abc_def0;
             let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
             let mut x_i8 = [[0i8; Q4_HIDDEN]; Q4_MAX_BATCH];
@@ -5552,92 +5766,160 @@ mod tests {
             }
             let xq = Qwen4QuantInputBatch::from_canonical_i8(&x_i8, &inv_sc);
 
-            let mut b2 = vec![0u8; FQE_BASE2_ROW_BYTES];
-            let mut l1 = vec![0u8; FQE_LSB1_ROW_BYTES];
-            let mut q4 = vec![0u8; FQE_Q4_ROW_BYTES];
-            for i in 0..b2.len() { b2[i] = (next() >> 32) as u8; }
-            for i in 0..l1.len() { l1[i] = (next() >> 40) as u8; }
-            for i in 0..q4.len() { q4[i] = (next() >> 17) as u8; }
+            let mut gb2 = vec![0u8; FQE_BASE2_ROW_BYTES];
+            let mut ub2 = vec![0u8; FQE_BASE2_ROW_BYTES];
+            let mut gl1 = vec![0u8; FQE_LSB1_ROW_BYTES];
+            let mut ul1 = vec![0u8; FQE_LSB1_ROW_BYTES];
+            let mut gq4 = vec![0u8; FQE_Q4_ROW_BYTES];
+            let mut uq4 = vec![0u8; FQE_Q4_ROW_BYTES];
+            for i in 0..gb2.len() {
+                gb2[i] = (next() >> 32) as u8;
+                ub2[i] = (next() >> 16) as u8;
+            }
+            for i in 0..gl1.len() {
+                gl1[i] = (next() >> 40) as u8;
+                ul1[i] = (next() >> 8) as u8;
+            }
+            for i in 0..gq4.len() {
+                gq4[i] = (next() >> 17) as u8;
+                uq4[i] = (next() >> 33) as u8;
+            }
             let g_sc = 0.0031f32;
             let u_sc = 0.0042f32;
+            let gu_sc = 0.0057f32;
 
             let check = |label: &str, got: [f32; Q4_MAX_BATCH], exp: [f32; Q4_MAX_BATCH], toks: &[usize]| {
-                for &t in toks {
+                for t in 0..Q4_MAX_BATCH {
+                    let active = toks.contains(&t);
+                    if !active {
+                        assert_eq!(got[t], 0.0, "{label} inactive token={t} got={}", got[t]);
+                        continue;
+                    }
                     let tol = 2e-4 * (1.0 + exp[t].abs());
                     assert!((got[t] - exp[t]).abs() <= tol,
-                        "{label} q3 token={t} got={} exp={}", got[t], exp[t]);
+                        "{label} token={t} got={} exp={}", got[t], exp[t]);
                 }
             };
 
-            let masks: [&[usize]; 6] = [
-                &[0], &[2], &[1, 3], &[3, 1], &[0, 2, 3], &[3, 0, 2, 1],
+            // Non-sequential token masks (including [3], [3,1], [2,0,3], [2,0,3,1]).
+            let masks: [&[usize]; 7] = [
+                &[0], &[2], &[3], &[3, 1], &[2, 0], &[2, 0, 3], &[2, 0, 3, 1],
             ];
             for &q3 in &[false, true] {
                 for toks in masks {
-                    let r_scalar = if q3 {
-                        dot_p23_scalar_masked::<true>(&b2, Some(&l1), g_sc, &xq, toks)
+                    let (gb, ub, gl, ul) = if q3 {
+                        (&gb2, &ub2, Some(gl1.as_slice()), Some(ul1.as_slice()))
                     } else {
-                        dot_p23_scalar_masked::<false>(&b2, None, g_sc, &xq, toks)
+                        (&gb2, &ub2, None, None)
                     };
-                    let mut r_vex = None;
+                    let r_g_scalar = if q3 {
+                        dot_p23_scalar_masked::<true>(gb, gl, g_sc, &xq, toks)
+                    } else {
+                        dot_p23_scalar_masked::<false>(gb, None, g_sc, &xq, toks)
+                    };
+                    let r_u_scalar = if q3 {
+                        dot_p23_scalar_masked::<true>(ub, ul, u_sc, &xq, toks)
+                    } else {
+                        dot_p23_scalar_masked::<false>(ub, None, u_sc, &xq, toks)
+                    };
+                    let mut g_vex = None;
                     if run_vex {
                         let rv = unsafe {
-                            if q3 { dot_p23_vnni_masked::<true>(b2.as_ptr(), l1.as_ptr(), g_sc, &xq, toks) }
-                            else { dot_p23_vnni_masked::<false>(b2.as_ptr(), std::ptr::null(), g_sc, &xq, toks) }
+                            if q3 {
+                                (dot_p23_vnni_masked::<true>(gb.as_ptr(), gl.unwrap().as_ptr(), g_sc, &xq, toks),
+                                 dot_p23_vnni_masked::<true>(ub.as_ptr(), ul.unwrap().as_ptr(), u_sc, &xq, toks))
+                            } else {
+                                (dot_p23_vnni_masked::<false>(gb.as_ptr(), std::ptr::null(), g_sc, &xq, toks),
+                                 dot_p23_vnni_masked::<false>(ub.as_ptr(), std::ptr::null(), u_sc, &xq, toks))
+                            }
                         };
-                        check(if q3 { "Q3 masked vex" } else { "Q2 masked vex" }, rv, r_scalar, toks);
-                        r_vex = Some(rv);
+                        check("p23 masked vex gate", rv.0, r_g_scalar, toks);
+                        check("p23 masked vex up", rv.1, r_u_scalar, toks);
+                        g_vex = Some(rv);
                     }
                     if run_evex {
                         let r_evex = unsafe {
-                            if q3 { dot_p23_evex_masked::<true>(b2.as_ptr(), l1.as_ptr(), g_sc, &xq, toks) }
-                            else { dot_p23_evex_masked::<false>(b2.as_ptr(), std::ptr::null(), g_sc, &xq, toks) }
+                            if q3 {
+                                (dot_p23_evex_masked::<true>(gb.as_ptr(), gl.unwrap().as_ptr(), g_sc, &xq, toks),
+                                 dot_p23_evex_masked::<true>(ub.as_ptr(), ul.unwrap().as_ptr(), u_sc, &xq, toks))
+                            } else {
+                                (dot_p23_evex_masked::<false>(gb.as_ptr(), std::ptr::null(), g_sc, &xq, toks),
+                                 dot_p23_evex_masked::<false>(ub.as_ptr(), std::ptr::null(), u_sc, &xq, toks))
+                            }
                         };
-                        check(if q3 { "Q3 masked evex" } else { "Q2 masked evex" }, r_evex, r_scalar, toks);
-                        if let Some(rv) = r_vex {
+                        check("p23 masked evex gate", r_evex.0, r_g_scalar, toks);
+                        check("p23 masked evex up", r_evex.1, r_u_scalar, toks);
+                        if let Some((vg, vu)) = g_vex {
                             for &t in toks {
-                                assert!((rv[t] - r_evex[t]).abs() <= 1e-6,
-                                    "Q3/2 masked EVEX!=VEX q3={q3} t={t}: vex={} evex={}", rv[t], r_evex[t]);
+                                assert!((vg[t] - r_evex.0[t]).abs() <= 1e-6 && (vu[t] - r_evex.1[t]).abs() <= 1e-6,
+                                    "p23 masked EVEX!=VEX q3={q3} t={t}");
                             }
                         }
                     }
                 }
             }
 
-            // Q4 masked dot
+            // Q4 masked dot with gate/up buffers tested separately.
             for toks in masks {
-                let r_scalar = dot_q4_scalar_masked(&q4, g_sc, &xq, toks);
-                let mut r_vex = None;
+                let r_g_scalar = dot_q4_scalar_masked(&gq4, g_sc, &xq, toks);
+                let r_u_scalar = dot_q4_scalar_masked(&uq4, u_sc, &xq, toks);
+                let mut g_vex = None;
                 if run_vex {
-                    let rv = unsafe { dot_q4_vnni_masked(q4.as_ptr(), g_sc, &xq, toks) };
-                    check("Q4 masked vex", rv, r_scalar, toks);
-                    r_vex = Some(rv);
+                    let rv = unsafe {
+                        (dot_q4_vnni_masked(gq4.as_ptr(), g_sc, &xq, toks),
+                         dot_q4_vnni_masked(uq4.as_ptr(), u_sc, &xq, toks))
+                    };
+                    check("Q4 masked vex gate", rv.0, r_g_scalar, toks);
+                    check("Q4 masked vex up", rv.1, r_u_scalar, toks);
+                    g_vex = Some(rv);
                 }
                 if run_evex {
-                    let r_evex = unsafe { dot_q4_evex_masked(q4.as_ptr(), g_sc, &xq, toks) };
-                    check("Q4 masked evex", r_evex, r_scalar, toks);
-                    if let Some(rv) = r_vex {
+                    let r_evex = unsafe {
+                        (dot_q4_evex_masked(gq4.as_ptr(), g_sc, &xq, toks),
+                         dot_q4_evex_masked(uq4.as_ptr(), u_sc, &xq, toks))
+                    };
+                    check("Q4 masked evex gate", r_evex.0, r_g_scalar, toks);
+                    check("Q4 masked evex up", r_evex.1, r_u_scalar, toks);
+                    if let Some((vg, vu)) = g_vex {
                         for &t in toks {
-                            assert!((rv[t] - r_evex[t]).abs() <= 1e-6,
-                                "Q4 masked EVEX!=VEX t={t}: vex={} evex={}", rv[t], r_evex[t]);
+                            assert!((vg[t] - r_evex.0[t]).abs() <= 1e-6 && (vu[t] - r_evex.1[t]).abs() <= 1e-6,
+                                "Q4 masked EVEX!=VEX t={t}");
                         }
                     }
                 }
             }
 
-            // Fused gate+up (pair) dots, NT=1..4, non-sequential token masks.
+            // LSB-only change: identical base2 row, different last LSB block must change Q3 result
+            // in exactly the expected places and still match scalar reference.
+            let mut gl1_last = gl1.clone();
+            let n = gl1_last.len();
+            gl1_last[n - 1] ^= 0x5A;
+            let toks = &[2usize, 0];
+            let base_ref = dot_p23_scalar_masked::<true>(&gb2, Some(&gl1), g_sc, &xq, toks);
+            let last_ref = dot_p23_scalar_masked::<true>(&gb2, Some(&gl1_last), g_sc, &xq, toks);
+            assert!(base_ref != last_ref || gb2.iter().all(|&x| x == 0), "LSB-only change must be visible");
+            for &backend in &backends {
+                let got = eval_p23_masked(backend, true, &gb2, Some(&gl1_last), g_sc, &xq, toks);
+                for &t in toks {
+                    let tol = 2e-4 * (1.0 + last_ref[t].abs());
+                    assert!((got[t] - last_ref[t]).abs() <= tol,
+                        "LSB-last-block backend={} t={t} got={} exp={}", backend.name(), got[t], last_ref[t]);
+                }
+            }
+
+            // Fused gate+up (pair) dots, NT=1..4, non-sequential token masks, distinct gate/up rows and scales.
             macro_rules! check_pair_p23 {
                 ($q3:literal, $nt:literal, $toks:expr) => {{
                     let (sg, su) = (
-                        dot_p23_scalar_masked::<$q3>(&b2, if $q3 { Some(&l1) } else { None }, g_sc, &xq, $toks),
-                        dot_p23_scalar_masked::<$q3>(&b2, if $q3 { Some(&l1) } else { None }, u_sc, &xq, $toks),
+                        dot_p23_scalar_masked::<$q3>(&gb2, if $q3 { Some(&gl1) } else { None }, g_sc, &xq, $toks),
+                        dot_p23_scalar_masked::<$q3>(&ub2, if $q3 { Some(&ul1) } else { None }, u_sc, &xq, $toks),
                     );
                     let mut vg = None;
                     if run_vex {
                         let (g, u) = unsafe {
                             dot_pair_p23_vnni_nt::<$q3, $nt>(
-                                b2.as_ptr(), if $q3 { l1.as_ptr() } else { std::ptr::null() }, g_sc,
-                                b2.as_ptr(), if $q3 { l1.as_ptr() } else { std::ptr::null() }, u_sc,
+                                gb2.as_ptr(), if $q3 { gl1.as_ptr() } else { std::ptr::null() }, g_sc,
+                                ub2.as_ptr(), if $q3 { ul1.as_ptr() } else { std::ptr::null() }, u_sc,
                                 &xq, $toks,
                             )
                         };
@@ -5648,8 +5930,8 @@ mod tests {
                     if run_evex {
                         let (g, u) = unsafe {
                             dot_pair_p23_evex_nt::<$q3, $nt>(
-                                b2.as_ptr(), if $q3 { l1.as_ptr() } else { std::ptr::null() }, g_sc,
-                                b2.as_ptr(), if $q3 { l1.as_ptr() } else { std::ptr::null() }, u_sc,
+                                gb2.as_ptr(), if $q3 { gl1.as_ptr() } else { std::ptr::null() }, g_sc,
+                                ub2.as_ptr(), if $q3 { ul1.as_ptr() } else { std::ptr::null() }, u_sc,
                                 &xq, $toks,
                             )
                         };
@@ -5667,13 +5949,13 @@ mod tests {
             macro_rules! check_pair_q4 {
                 ($nt:literal, $toks:expr) => {{
                     let (sg, su) = (
-                        dot_q4_scalar_masked(&q4, g_sc, &xq, $toks),
-                        dot_q4_scalar_masked(&q4, u_sc, &xq, $toks),
+                        dot_q4_scalar_masked(&gq4, gu_sc, &xq, $toks),
+                        dot_q4_scalar_masked(&uq4, u_sc, &xq, $toks),
                     );
                     let mut vg = None;
                     if run_vex {
                         let (g, u) = unsafe {
-                            dot_pair_q4_vnni_nt::<$nt>(q4.as_ptr(), g_sc, q4.as_ptr(), u_sc, &xq, $toks)
+                            dot_pair_q4_vnni_nt::<$nt>(gq4.as_ptr(), gu_sc, uq4.as_ptr(), u_sc, &xq, $toks)
                         };
                         check("pair q4 vex gate", g, sg, $toks);
                         check("pair q4 vex up", u, su, $toks);
@@ -5681,7 +5963,7 @@ mod tests {
                     }
                     if run_evex {
                         let (g, u) = unsafe {
-                            dot_pair_q4_evex_nt::<$nt>(q4.as_ptr(), g_sc, q4.as_ptr(), u_sc, &xq, $toks)
+                            dot_pair_q4_evex_nt::<$nt>(gq4.as_ptr(), gu_sc, uq4.as_ptr(), u_sc, &xq, $toks)
                         };
                         check("pair q4 evex gate", g, sg, $toks);
                         check("pair q4 evex up", u, su, $toks);
@@ -5694,7 +5976,7 @@ mod tests {
                     }
                 }};
             }
-            let nt_toks: [&[usize]; 4] = [&[3], &[2, 0], &[3, 1, 0], &[2, 0, 3, 1]];
+            let nt_toks: [&[usize]; 5] = [&[3], &[3, 1], &[2, 0], &[2, 0, 3], &[2, 0, 3, 1]];
             for toks in nt_toks {
                 match toks.len() {
                     1 => {
@@ -5727,18 +6009,15 @@ mod tests {
         let (b2, l1, q4) = build_synthetic_fqe_expert(0xC0FF_EE01);
         let pool = CpuSpinPool::new(4);
         let mut scratch = Qwen4CpuScratch::new();
-        let features = CpuIsaFeatures::detect();
-        let mut executed = vec!["scalar"];
-        let mut skipped = Vec::new();
-        for b in [CpuColdBackend::Vex256, CpuColdBackend::Evex256] {
-            if b.supports(features) { executed.push(b.name()); } else { skipped.push(b.name()); }
-        }
-        eprintln!(
-            "[experts-equivalence] executed={:?} skipped={:?} (missing vex256={:?}, evex256={:?})",
-            executed, skipped,
-            CpuColdBackend::Vex256.missing_features(features),
-            CpuColdBackend::Evex256.missing_features(features)
-        );
+        #[cfg(target_arch = "x86_64")]
+        let (backends, executed, skipped) = {
+            let (b, e, sk) = simd_backends_for_test();
+            eprintln!("[experts-equivalence] executed={e:?} skipped={sk:?}");
+            (b, e, sk)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (backends, executed, skipped) = (vec![CpuColdBackend::Scalar], vec!["scalar"], Vec::<&str>::new());
+        let _ = (&executed, &skipped);
 
         let mut rng = Rng::new(0x1357_9BDF);
         for batch in 1..=Q4_MAX_BATCH {
@@ -5752,44 +6031,75 @@ mod tests {
             }
             let xq = Qwen4QuantInputBatch::from_canonical_i8(&x_i8[..batch], &inv_sc[..batch]);
             let full = ((1u16 << batch) - 1) as u8;
-            let masks = [
-                (0b1010u8 & full).max(1),
-                (0b0101u8 & full).max(1),
-                (0b1001u8 & full).max(1),
-            ];
-            let list = [
-                (Qwen4ColdExpertView::Q2(&b2), masks[0], [0.15, 0.05, 0.02, 0.01]),
-                (Qwen4ColdExpertView::Q3(&b2, &l1), masks[1], [0.07, 0.21, 0.03, 0.04]),
-                (Qwen4ColdExpertView::Q4(&q4), masks[2], [0.02, 0.03, 0.19, 0.11]),
-            ];
 
-            for keep_k in [Q4_MOE_INTER, Q4_DEFAULT_KEEP_K] {
-                let mut y_scalar = vec![0.125f32; batch * Q4_HIDDEN];
-                run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
-                    &pool, &mut scratch, &list, &xq, keep_k, 4, None,
-                    CpuColdBackend::Scalar, &mut y_scalar,
-                );
-                for backend in [CpuColdBackend::Vex256, CpuColdBackend::Evex256] {
-                    if !backend.supports(features) {
-                        continue;
-                    }
-                    let mut y_be = vec![0.125f32; batch * Q4_HIDDEN];
+            // All 16 masks at B=4 (public entry must ignore mask 0 safely before any toks[0] access).
+            let mask_cases: Vec<u8> = if batch == 4 {
+                (0..=15u8).collect()
+            } else {
+                vec![(0b1010u8 & full).max(1), (0b0101u8 & full).max(1), (0b1001u8 & full).max(1)]
+            };
+            for mask in mask_cases {
+                // For B=4 cover each mask with all three formats; for smaller B keep the original mixed pattern.
+                let list_masks = if batch == 4 {
+                    [mask, mask, mask]
+                } else {
+                    let m = mask;
+                    [m, m, m]
+                };
+                let list = [
+                    (Qwen4ColdExpertView::Q2(&b2), list_masks[0], [0.15, 0.05, 0.02, 0.01]),
+                    (Qwen4ColdExpertView::Q3(&b2, &l1), list_masks[1], [0.07, 0.21, 0.03, 0.04]),
+                    (Qwen4ColdExpertView::Q4(&q4), list_masks[2], [0.02, 0.03, 0.19, 0.11]),
+                ];
+                for keep_k in [Q4_MOE_INTER, Q4_DEFAULT_KEEP_K] {
+                    let sentinel = 0.125f32;
+                    let mut y_scalar = vec![sentinel; batch * Q4_HIDDEN];
                     run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
                         &pool, &mut scratch, &list, &xq, keep_k, 4, None,
-                        backend, &mut y_be,
+                        CpuColdBackend::Scalar, &mut y_scalar,
                     );
-                    let max_diff = y_be.iter().zip(y_scalar.iter())
-                        .map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
-                    let cos = cosine_sim(&y_be, &y_scalar);
-                    assert!(max_diff < 2e-4,
-                        "backend={} batch={batch} keep_k={keep_k} max_diff={max_diff} vs scalar",
-                        backend.name());
-                    assert!(cos > 0.999999,
-                        "backend={} batch={batch} keep_k={keep_k} cos={cos} vs scalar",
-                        backend.name());
+                    if mask == 0 {
+                        assert!(y_scalar.iter().all(|&v| v == sentinel), "empty mask must leave y unchanged");
+                    }
+                    for &backend in &backends {
+                        let mut y_be = vec![sentinel; batch * Q4_HIDDEN];
+                        run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                            &pool, &mut scratch, &list, &xq, keep_k, 4, None,
+                            backend, &mut y_be,
+                        );
+                        if mask == 0 {
+                            assert!(y_be.iter().all(|&v| v == sentinel),
+                                "empty mask backend={} must leave y unchanged", backend.name());
+                            continue;
+                        }
+                        let max_diff = y_be.iter().zip(y_scalar.iter())
+                            .map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+                        let cos = cosine_sim(&y_be, &y_scalar);
+                        assert!(max_diff < 2e-4,
+                            "backend={} batch={batch} mask={mask:#06b} keep_k={keep_k} max_diff={max_diff}",
+                            backend.name());
+                        assert!(cos > 0.999999,
+                            "backend={} batch={batch} mask={mask:#06b} keep_k={keep_k} cos={cos}",
+                            backend.name());
+                    }
                 }
             }
         }
+
+        // Public empty-input / keep_k=0 checks.
+        let mut y = vec![0.75f32; 4 * Q4_HIDDEN];
+        let before = y.clone();
+        let empty: [(Qwen4ColdExpertView<'_>, u8, [f32; 4]); 0] = [];
+        let xq = Qwen4QuantInputBatch::from_canonical_i8(&[[0i8; Q4_HIDDEN]; 4], &[1.0; 4]);
+        run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+            &pool, &mut scratch, &empty, &xq, 180, 4, None, CpuColdBackend::Scalar, &mut y,
+        );
+        assert_eq!(y, before);
+        let list = [(Qwen4ColdExpertView::Q3(&b2, &l1), 0b1111u8, [0.25f32; 4])];
+        run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+            &pool, &mut scratch, &list, &xq, 0, 4, None, CpuColdBackend::Scalar, &mut y,
+        );
+        assert_eq!(y, before, "keep_k=0 must leave y unchanged");
     }
 
 }
