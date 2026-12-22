@@ -23,8 +23,12 @@
 //! - Exact `silu(x)` by default (no hard ±10 clamp unless explicitly configured)
 //! - Reusable zero-allocation `Qwen4CpuScratch` (plus thread-local scratch for the simple entry point)
 
-use flact_core::q23::{cpu_slot_to_canon, LLOYD_Q3_I8, LLOYD_Q3_U8, PROG_BASE2_I8, PROG_BASE2_U8};
-use flact_core::q4::{cpu_q4_slot_to_canon, LLOYD_Q4_I8, LLOYD_Q4_U8};
+use flact_core::q23::{cpu_slot_to_canon, LLOYD_Q3_I8, PROG_BASE2_I8};
+#[cfg(target_arch = "x86_64")]
+use flact_core::q23::{LLOYD_Q3_U8, PROG_BASE2_U8};
+use flact_core::q4::{cpu_q4_slot_to_canon, LLOYD_Q4_I8};
+#[cfg(target_arch = "x86_64")]
+use flact_core::q4::LLOYD_Q4_U8;
 use flact_engine::tier_dispatcher::CpuSpinPool;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3390,6 +3394,7 @@ fn stage1_range_scalar(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 macro_rules! define_stage1_range_simd {
     ($(#[$attrs:meta])* fn $name:ident, $p23:ident, $q4:ident) => {
         $(#[$attrs])*
@@ -3519,6 +3524,7 @@ fn stage2_range_scalar(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 macro_rules! define_stage2_range_simd {
     (
         $(#[$attrs:meta])*
@@ -4991,6 +4997,7 @@ unsafe fn dot_pair_q4_evex_nt<const NT: usize>(
 // Requires AVX2 + FMA + AVX512F + AVX512BW + AVX512VNNI; no VL/DQ/VBMI needed.
 // =========================================================================
 
+#[cfg(target_arch = "x86_64")]
 const Q23_Q2_LUT16: [u8; 16] = {
     let mut a = [0u8; 16];
     a[0] = PROG_BASE2_U8[0];
@@ -4999,6 +5006,7 @@ const Q23_Q2_LUT16: [u8; 16] = {
     a[3] = PROG_BASE2_U8[3];
     a
 };
+#[cfg(target_arch = "x86_64")]
 const Q23_Q3_LUT16: [u8; 16] = {
     let mut a = [0u8; 16];
     let mut i = 0;
@@ -5008,6 +5016,7 @@ const Q23_Q3_LUT16: [u8; 16] = {
     }
     a
 };
+#[cfg(target_arch = "x86_64")]
 const Q23_Q2_ALT16: [u8; 16] = {
     let mut a = [0u8; 16];
     a[4] = PROG_BASE2_U8[1];
@@ -5015,6 +5024,7 @@ const Q23_Q2_ALT16: [u8; 16] = {
     a[12] = PROG_BASE2_U8[3];
     a
 };
+#[cfg(target_arch = "x86_64")]
 const Q23_Q3_ALT16: [u8; 16] = {
     let mut a = [0u8; 16];
     let mut i = 0;
@@ -5024,6 +5034,7 @@ const Q23_Q3_ALT16: [u8; 16] = {
     }
     a
 };
+#[cfg(target_arch = "x86_64")]
 const fn make_p23_lut_512(base: [u8; 16], alt: [u8; 16]) -> [u8; 64] {
     let mut out = [0u8; 64];
     let mut lane = 0usize;
@@ -5037,8 +5048,11 @@ const fn make_p23_lut_512(base: [u8; 16], alt: [u8; 16]) -> [u8; 64] {
     }
     out
 }
+#[cfg(target_arch = "x86_64")]
 const P23_Q2_LUT_512: [u8; 64] = make_p23_lut_512(Q23_Q2_LUT16, Q23_Q2_ALT16);
+#[cfg(target_arch = "x86_64")]
 const P23_Q3_LUT_512: [u8; 64] = make_p23_lut_512(Q23_Q3_LUT16, Q23_Q3_ALT16);
+#[cfg(target_arch = "x86_64")]
 const Q4_LUT_512: [u8; 64] = {
     let mut out = [0u8; 64];
     let mut lane = 0usize;
@@ -5068,6 +5082,7 @@ unsafe fn hsum512(v: std::arch::x86_64::__m512i) -> i32 {
     s
 }
 
+#[cfg(target_arch = "x86_64")]
 macro_rules! join256_512 {
     ($lo:expr, $hi:expr) => {
         std::arch::x86_64::_mm512_inserti64x4(
@@ -5495,8 +5510,12 @@ unsafe fn dot_pair_p23_evex512_nt<const Q3: bool, const NT: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flact_core::q23::{decode_row_q2_ref, decode_row_q3_ref, encode_row_prog23, LLOYD_Q3_U8, PROG_BASE2_U8};
-    use flact_core::q4::{decode_row_q4_ref, encode_row_q4, LLOYD_Q4_U8};
+    use flact_core::q23::{decode_row_q2_ref, decode_row_q3_ref, encode_row_prog23};
+    use flact_core::q4::{decode_row_q4_ref, encode_row_q4};
+    #[cfg(target_arch = "x86_64")]
+    use flact_core::q23::{LLOYD_Q3_U8, PROG_BASE2_U8};
+    #[cfg(target_arch = "x86_64")]
+    use flact_core::q4::LLOYD_Q4_U8;
     use flact_core::wht::Rng;
 
     fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
@@ -5696,6 +5715,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn required_test_backend() -> Option<CpuColdBackend> {
         match std::env::var("FLACT_TEST_REQUIRE_BACKEND") {
             Ok(raw) if !raw.trim().is_empty() => {
@@ -5817,6 +5837,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn exact_int_dot_ref(w: &[f32; Q4_HIDDEN], x: &[i8; Q4_HIDDEN]) -> i32 {
         let mut s = 0i32;
         for i in 0..Q4_HIDDEN {
@@ -6379,6 +6400,28 @@ mod tests {
     #[ignore]
     fn bench_cpu_cold_ddr5_breakdown() {
         use std::time::Instant;
+        #[cfg(target_arch = "x86_64")]
+        fn scalar_stage3_p23_unpermute(
+            partials: &mut [f32],
+            nt: usize,
+            batch: usize,
+            y_rot_out: &mut [f32],
+        ) {
+            let stride_y = batch * Q4_HIDDEN;
+            for tid in 1..nt {
+                let src_off = tid * stride_y;
+                for i in 0..stride_y {
+                    partials[i] += partials[src_off + i];
+                }
+            }
+            for t in 0..batch {
+                let base = t * Q4_HIDDEN;
+                let dst = &mut y_rot_out[base..base + Q4_HIDDEN];
+                for pos in 0..Q4_HIDDEN {
+                    dst[P23_SLOT_TO_CANON[pos] as usize] += partials[base + pos];
+                }
+            }
+        }
         let requested = std::env::var(CpuColdBackend::ENV_VAR).unwrap_or_else(|_| "auto".into());
         let features = CpuIsaFeatures::detect();
         let backend = resolve_cpu_cold_backend();
@@ -6545,8 +6588,36 @@ mod tests {
                 backend.name(), dot_kernel, us_dot, (512.0 * 1536.0) / (us_dot * 1e3)
             );
 
-            // Down is AVX2+FMA in this revision (Milestone I); skip if that ISA is unavailable.
-            let down_ok = features.avx2 && features.fma;
+            // Down and Stage 3 are dispatched by the actual selected backend.
+            type AxpyP23OneFn = unsafe fn(
+                *const u8, *const u8, [f32; Q4_MAX_BATCH], &[usize], *mut f32,
+            );
+            unsafe fn scalar_axpy_p23_q3_nt1(
+                b_ptr: *const u8,
+                l_ptr: *const u8,
+                coeffs: [f32; Q4_MAX_BATCH],
+                toks: &[usize],
+                y_perm: *mut f32,
+            ) {
+                let b = std::slice::from_raw_parts(b_ptr, FQE_BASE2_ROW_BYTES);
+                let l = std::slice::from_raw_parts(l_ptr, FQE_LSB1_ROW_BYTES);
+                let y = std::slice::from_raw_parts_mut(y_perm, Q4_MAX_BATCH * Q4_HIDDEN);
+                axpy_p23_scalar_masked::<true>(b, Some(l), coeffs, toks, y);
+            }
+            let (axpy_fn, down_kernel): (AxpyP23OneFn, &str) = match backend {
+                CpuColdBackend::Scalar => (scalar_axpy_p23_q3_nt1, "scalar"),
+                CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => {
+                    (axpy_p23_f32_one_nt::<true, 1>, "avx2_fma")
+                }
+                CpuColdBackend::Evex512 => {
+                    (axpy_p23_f32_one_evex512::<true, 1>, "evex512_zmm_fma")
+                }
+            };
+            let down_ok = match backend {
+                CpuColdBackend::Scalar => true,
+                CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => features.avx2 && features.fma,
+                CpuColdBackend::Evex512 => CpuColdBackend::Evex512.supports(features),
+            };
             if down_ok {
                 let t_axpy = Instant::now();
                 let mut partials = vec![0.0f32; 12 * batch * Q4_HIDDEN];
@@ -6570,7 +6641,7 @@ mod tests {
                                 let (_, db) = Qwen4ColdExpertView::base2_neuron(&b_ref[ei], j);
                                 let (_, dl) = Qwen4ColdExpertView::lsb1_neuron(&l_ref[ei], j);
                                 unsafe {
-                                    axpy_p23_f32_one_nt::<true, 1>(
+                                    axpy_fn(
                                         db.as_ptr(), dl.as_ptr(), coeffs, toks, lp,
                                     );
                                 }
@@ -6580,34 +6651,59 @@ mod tests {
                 }
                 let us_axpy = t_axpy.elapsed().as_secs_f64() * 1e6 / 160.0;
                 println!(
-                    "[ISOLATED backend={} stage=down kernel=avx2_fma format=Q3 NT=1 threads=12] {:5.1} us/exp ({:5.2} GB/s)",
-                    backend.name(), us_axpy, (512.0 * 768.0) / (us_axpy * 1e3)
+                    "[ISOLATED backend={} stage=down kernel={} format=Q3 NT=1 threads=12] {:5.1} us/exp ({:5.2} GB/s)",
+                    backend.name(), down_kernel, us_axpy, (512.0 * 768.0) / (us_axpy * 1e3)
                 );
             } else {
                 println!(
-                    "[ISOLATED backend={} stage=down SKIP missing=avx2/fma]",
-                    backend.name()
+                    "[ISOLATED backend={} stage=down SKIP missing={}]",
+                    backend.name(),
+                    match backend {
+                        CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => "avx2/fma",
+                        CpuColdBackend::Evex512 => "avx512f/bw/vnni",
+                        CpuColdBackend::Scalar => "none",
+                    }
                 );
             }
 
-            // Stage 3: AVX2 for Milestone I; use the actual available kernel.
-            if features.avx2 {
-                let partials = vec![0.0f32; 12 * batch * Q4_HIDDEN];
+            let (stage3_kernel, stage3_ok) = match backend {
+                CpuColdBackend::Scalar => ("scalar", true),
+                CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => ("avx2", features.avx2),
+                CpuColdBackend::Evex512 => (
+                    "evex512_zmm",
+                    CpuColdBackend::Evex512.supports(features),
+                ),
+            };
+            if stage3_ok {
+                let mut partials = vec![0.0f32; 12 * batch * Q4_HIDDEN];
                 let t_s3 = Instant::now();
                 for _ in 0..320 {
-                    unsafe {
-                        stage3_reduce_unpermute_p23_avx2(&partials, 12, batch, &mut y);
+                    match backend {
+                        CpuColdBackend::Scalar => {
+                            scalar_stage3_p23_unpermute(&mut partials, 12, batch, &mut y);
+                        }
+                        CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => unsafe {
+                            stage3_reduce_unpermute_p23_avx2(&partials, 12, batch, &mut y);
+                        },
+                        CpuColdBackend::Evex512 => unsafe {
+                            stage3_reduce_unpermute_p23_evex512(&partials, 12, batch, &mut y);
+                        },
                     }
                 }
                 let us_s3 = t_s3.elapsed().as_secs_f64() * 1e6 / 320.0;
                 println!(
-                    "[ISOLATED backend={} stage=stage3 kernel=avx2 format=Q3 NT=4 threads=12 B=4] {:5.2} us/layer",
-                    backend.name(), us_s3
+                    "[ISOLATED backend={} stage=stage3 kernel={} format=Q3 NT=4 threads=12 B=4] {:5.2} us/layer",
+                    backend.name(), stage3_kernel, us_s3
                 );
             } else {
                 println!(
-                    "[ISOLATED backend={} stage=stage3 SKIP missing=avx2]",
-                    backend.name()
+                    "[ISOLATED backend={} stage=stage3 SKIP missing={}]",
+                    backend.name(),
+                    match backend {
+                        CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => "avx2",
+                        CpuColdBackend::Evex512 => "avx512f",
+                        CpuColdBackend::Scalar => "none",
+                    }
                 );
             }
         }
@@ -7348,6 +7444,7 @@ mod tests {
         CpuColdBackend::Evex512.supports(CpuIsaFeatures::detect())
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn simd_lut_constants_match_flact_core_tables() {
         assert_eq!(Q23_Q2_LUT16[0..4], PROG_BASE2_U8);
