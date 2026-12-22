@@ -13,7 +13,7 @@
 
 use flact_core::q23::{cpu_slot_to_canon, LLOYD_Q3_I8, PROG_BASE2_I8};
 use flact_core::q4::{cpu_q4_slot_to_canon, LLOYD_Q4_I8};
-use flact_engine::tier_dispatcher::{has_avx512_vnni, has_avx_vnni, CpuSpinPool};
+use flact_engine::tier_dispatcher::CpuSpinPool;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(target_arch = "x86_64")]
@@ -66,6 +66,170 @@ pub const FQE_Q4_EXPERT_BYTES: usize = FQE_Q4_NEURONS_OFF + Q4_MOE_INTER * FQE_Q
 
 const FQE_NUM_P23_G128: usize = Q4_HIDDEN / 128; // 16
 const FQE_NUM_Q4_G64: usize = Q4_HIDDEN / 64; // 32
+
+// =========================================================================
+// CPU Cold-Path Backend Selection (Scalar / VEX-256 / EVEX-256)
+// =========================================================================
+
+/// CPU ISA features relevant for the Qwen4 cold-path backend selection.
+///
+/// `Vex256` requires `AVX2 + FMA + AVX-VNNI` (VEX-encoded `vpdpbusd`).
+/// `Evex256` requires `AVX2 + FMA + AVX512F + AVX512VL + AVX512-VNNI` (EVEX-encoded
+/// 256-bit `vpdpbusd`). EVEX-256 does NOT depend on VEX AVX-VNNI, so Zen 4 selects
+/// it even when `avxvnni` is absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuIsaFeatures {
+    pub avx2: bool,
+    pub fma: bool,
+    pub avx_vnni: bool,
+    pub avx512f: bool,
+    pub avx512vl: bool,
+    pub avx512_vnni: bool,
+}
+
+impl CpuIsaFeatures {
+    /// Query the actual CPU once (cached for the process lifetime). All flags are false on non-x86_64.
+    pub fn detect() -> Self {
+        static CACHE: std::sync::OnceLock<CpuIsaFeatures> = std::sync::OnceLock::new();
+        *CACHE.get_or_init(Self::detect_uncached)
+    }
+
+    fn detect_uncached() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self {
+                avx2: std::arch::is_x86_feature_detected!("avx2"),
+                fma: std::arch::is_x86_feature_detected!("fma"),
+                avx_vnni: std::arch::is_x86_feature_detected!("avxvnni"),
+                avx512f: std::arch::is_x86_feature_detected!("avx512f"),
+                avx512vl: std::arch::is_x86_feature_detected!("avx512vl"),
+                avx512_vnni: std::arch::is_x86_feature_detected!("avx512vnni"),
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self::default()
+        }
+    }
+}
+
+/// Selected SIMD backend for the Qwen4 cold path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuColdBackend {
+    /// Portable scalar fallback (always supported).
+    Scalar,
+    /// 256-bit VEX AVX-VNNI (`vpdpbusd`, AVX2+FMA+AVX-VNNI).
+    Vex256,
+    /// 256-bit EVEX AVX512-VNNI+VL (`vpdpbusd`, AVX2+FMA+AVX512F+AVX512VL+AVX512-VNNI).
+    Evex256,
+}
+
+impl CpuColdBackend {
+    /// Environment variable for forced backend selection (`scalar`, `vex256`, `evex256`, or `auto`).
+    pub const ENV_VAR: &'static str = "FLACT_CPU_BACKEND";
+    pub const ALL: [CpuColdBackend; 3] = [Self::Scalar, Self::Vex256, Self::Evex256];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Vex256 => "vex256",
+            Self::Evex256 => "evex256",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "scalar" | "scalar-fallback" => Some(Self::Scalar),
+            "vex256" | "vex" | "avx-vnni" | "avxvnni" => Some(Self::Vex256),
+            "evex256" | "evex" | "avx512-vnni" | "avx512vnni" => Some(Self::Evex256),
+            _ => None,
+        }
+    }
+
+    /// Features missing for this backend under a synthetic/real feature snapshot.
+    pub fn missing_features(self, features: CpuIsaFeatures) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        match self {
+            Self::Scalar => {}
+            Self::Vex256 => {
+                if !features.avx2 { missing.push("avx2"); }
+                if !features.fma { missing.push("fma"); }
+                if !features.avx_vnni { missing.push("avxvnni"); }
+            }
+            Self::Evex256 => {
+                if !features.avx2 { missing.push("avx2"); }
+                if !features.fma { missing.push("fma"); }
+                if !features.avx512f { missing.push("avx512f"); }
+                if !features.avx512vl { missing.push("avx512vl"); }
+                if !features.avx512_vnni { missing.push("avx512vnni"); }
+            }
+        }
+        missing
+    }
+
+    pub fn supports(self, features: CpuIsaFeatures) -> bool {
+        self.missing_features(features).is_empty()
+    }
+
+    /// Validate a forced backend against the actual/synthetic ISA flags.
+    pub fn validate(self, features: CpuIsaFeatures) -> Result<(), String> {
+        let missing = self.missing_features(features);
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "backend {} requires missing CPU features: {}",
+                self.name(),
+                missing.join(", ")
+            ))
+        }
+    }
+
+    /// Select the best available backend independently for VEX-256 and EVEX-256.
+    /// EVEX-256 is preferred when supported and does not depend on VEX AVX-VNNI.
+    pub fn select(features: CpuIsaFeatures) -> Self {
+        if Self::Evex256.supports(features) {
+            Self::Evex256
+        } else if Self::Vex256.supports(features) {
+            Self::Vex256
+        } else {
+            Self::Scalar
+        }
+    }
+
+    pub fn detect() -> Self {
+        Self::select(CpuIsaFeatures::detect())
+    }
+}
+
+/// Resolve the backend for a top-level call.
+///
+/// `FLACT_CPU_BACKEND=scalar|vex256|evex256` forces a backend (validated against the real CPU;
+/// unsupported forced backends panic with the missing feature list). `auto`/unset selects
+/// Evex256 > Vex256 > Scalar automatically.
+pub fn resolve_cpu_cold_backend() -> CpuColdBackend {
+    let features = CpuIsaFeatures::detect();
+    match std::env::var(CpuColdBackend::ENV_VAR) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                CpuColdBackend::select(features)
+            } else {
+                let backend = CpuColdBackend::from_name(trimmed).unwrap_or_else(|| {
+                    panic!(
+                        "invalid {}={:?} (expected scalar|vex256|evex256|auto)",
+                        CpuColdBackend::ENV_VAR, trimmed
+                    )
+                });
+                if let Err(e) = backend.validate(features) {
+                    panic!("{}={} is not supported on this CPU: {}", CpuColdBackend::ENV_VAR, backend.name(), e);
+                }
+                backend
+            }
+        }
+        Err(_) => CpuColdBackend::select(features),
+    }
+}
 
 /// Precomputed `[u16; 2048]` LUT mapping CPU AVX2 `Prog2+1` (`Q2`/`Q3`) stream slot `pos`
 /// to canonical WHT-rotated hidden index `0..2048`.
@@ -165,7 +329,7 @@ impl Qwen4QuantInputBatch {
         let batch = x_i8.len().min(x_inv_sc.len()).min(Q4_MAX_BATCH);
         self.batch = batch;
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if CpuIsaFeatures::detect().avx2 {
             for t in 0..batch {
                 self.inv_sc[t] = x_inv_sc[t];
                 unsafe {
@@ -200,7 +364,7 @@ impl Qwen4QuantInputBatch {
         let batch = x_i8.len().min(x_inv_sc.len()).min(Q4_MAX_BATCH);
         self.batch = batch;
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if CpuIsaFeatures::detect().avx2 {
             for t in 0..batch {
                 self.inv_sc[t] = x_inv_sc[t];
                 unsafe {
@@ -864,50 +1028,6 @@ unsafe fn dpbusd_evex256(
 }
 
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn dot_p23_best_nt<const Q3: bool, const NT: usize>(
-    b_ptr: *const u8, l_ptr: *const u8, sc: f32, xq: &Qwen4QuantInputBatch, toks: &[usize],
-) -> [f32; Q4_MAX_BATCH] {
-    if has_avx512_vnni() { dot_p23_evex_nt::<Q3, NT>(b_ptr, l_ptr, sc, xq, toks) }
-    else { dot_p23_vnni_nt::<Q3, NT>(b_ptr, l_ptr, sc, xq, toks) }
-}
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn dot_p23_best_masked<const Q3: bool>(
-    b_ptr: *const u8, l_ptr: *const u8, sc: f32, xq: &Qwen4QuantInputBatch, toks: &[usize],
-) -> [f32; Q4_MAX_BATCH] {
-    if has_avx512_vnni() { dot_p23_evex_masked::<Q3>(b_ptr, l_ptr, sc, xq, toks) }
-    else { dot_p23_vnni_masked::<Q3>(b_ptr, l_ptr, sc, xq, toks) }
-}
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn dot_q4_best_masked(
-    p: *const u8, sc: f32, xq: &Qwen4QuantInputBatch, toks: &[usize],
-) -> [f32; Q4_MAX_BATCH] {
-    if has_avx512_vnni() { dot_q4_evex_masked(p, sc, xq, toks) }
-    else { dot_q4_vnni_masked(p, sc, xq, toks) }
-}
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn dot_pair_p23_best_nt<const Q3: bool, const NT: usize>(
-    gb_ptr: *const u8, gl_ptr: *const u8, g_sc: f32,
-    ub_ptr: *const u8, ul_ptr: *const u8, u_sc: f32,
-    xq: &Qwen4QuantInputBatch, toks: &[usize],
-) -> ([f32; Q4_MAX_BATCH], [f32; Q4_MAX_BATCH]) {
-    if has_avx512_vnni() { dot_pair_p23_evex_nt::<Q3, NT>(gb_ptr, gl_ptr, g_sc, ub_ptr, ul_ptr, u_sc, xq, toks) }
-    else { dot_pair_p23_vnni_nt::<Q3, NT>(gb_ptr, gl_ptr, g_sc, ub_ptr, ul_ptr, u_sc, xq, toks) }
-}
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn dot_pair_q4_best_nt<const NT: usize>(
-    gb_ptr: *const u8, g_sc: f32, ub_ptr: *const u8, u_sc: f32,
-    xq: &Qwen4QuantInputBatch, toks: &[usize],
-) -> ([f32; Q4_MAX_BATCH], [f32; Q4_MAX_BATCH]) {
-    if has_avx512_vnni() { dot_pair_q4_evex_nt::<NT>(gb_ptr, g_sc, ub_ptr, u_sc, xq, toks) }
-    else { dot_pair_q4_vnni_nt::<NT>(gb_ptr, g_sc, ub_ptr, u_sc, xq, toks) }
-}
-
 unsafe fn hsum32(v: std::arch::x86_64::__m256i) -> i32 {
     use std::arch::x86_64::*;
     let s4 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
@@ -1367,6 +1487,7 @@ unsafe fn dot_pair_p23_vnni_nt<const Q3: bool, const NT: usize>(
 /// weight vector once and reuses across all `NT` active tokens, matching scalar `f32` to `< 1e-6`!
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 unsafe fn axpy_p23_f32_one_nt<const Q3: bool, const NT: usize>(
     b_ptr: *const u8,
     l_ptr: *const u8,
@@ -1520,6 +1641,7 @@ unsafe fn axpy_p23_f32_one_nt<const Q3: bool, const NT: usize>(
 /// live YMM registers (zero stack spills) and exact `< 1e-6` IEEE-754 `f32` fidelity!
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 unsafe fn axpy_p23_f32_two_nt1<const Q3: bool>(
     b0_ptr: *const u8,
     l0_ptr: *const u8,
@@ -1931,6 +2053,7 @@ unsafe fn dot_pair_q4_vnni_nt<const NT: usize>(
 /// Zero-spill single-neuron exact-`f32` AVX2+FMA down-projection for `Q4` (`H = 2048`, 32 iterations).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 unsafe fn axpy_q4_f32_one_nt<const NT: usize>(
     p: *const u8,
     coeffs: [f32; Q4_MAX_BATCH],
@@ -2021,7 +2144,7 @@ unsafe fn axpy_q4_f32_one_nt<const NT: usize>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avxvnni")]
-unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
+unsafe fn run_dense_chunk_vex_nt<const NT: usize>(
     view: Qwen4ColdExpertView<'_>,
     weights: [f32; Q4_MAX_BATCH],
     xq: &Qwen4QuantInputBatch,
@@ -2060,7 +2183,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let gl0 = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
                     let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
                     let (ul0, dl0) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                    let (gv0, uv0) = dot_pair_p23_best_nt::<true, 1>(
+                    let (gv0, uv0) = dot_pair_p23_vnni_nt::<true, 1>(
                         gb0.as_ptr(),
                         gl0.as_ptr(),
                         view.gate_scale_at(j),
@@ -2080,7 +2203,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let gl1 = Qwen4ColdExpertView::lsb1_gate_row(l1, j2);
                     let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
                     let (ul1, dl1) = Qwen4ColdExpertView::lsb1_neuron(l1, j2);
-                    let (gv1, uv1) = dot_pair_p23_best_nt::<true, 1>(
+                    let (gv1, uv1) = dot_pair_p23_vnni_nt::<true, 1>(
                         gb1.as_ptr(),
                         gl1.as_ptr(),
                         view.gate_scale_at(j2),
@@ -2111,7 +2234,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let gl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
                     let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
                     let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                    let (gvals, uvals) = dot_pair_p23_best_nt::<true, 1>(
+                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<true, 1>(
                         gb.as_ptr(),
                         gl.as_ptr(),
                         view.gate_scale_at(j),
@@ -2152,7 +2275,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let g_sc = view.gate_scale_at(j);
                     let u_sc = view.up_scale_at(j);
                     let dn_sc = view.dn_scale_at(j);
-                    let (gvals, uvals) = dot_pair_p23_best_nt::<true, NT>(
+                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<true, NT>(
                         gb.as_ptr(),
                         gl.as_ptr(),
                         g_sc,
@@ -2195,7 +2318,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     }
                     let gb0 = Qwen4ColdExpertView::base2_gate_row(b2, j);
                     let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let (gv0, uv0) = dot_pair_p23_best_nt::<false, 1>(
+                    let (gv0, uv0) = dot_pair_p23_vnni_nt::<false, 1>(
                         gb0.as_ptr(),
                         std::ptr::null(),
                         view.gate_scale_at(j),
@@ -2213,7 +2336,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let j2 = j + 1;
                     let gb1 = Qwen4ColdExpertView::base2_gate_row(b2, j2);
                     let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
-                    let (gv1, uv1) = dot_pair_p23_best_nt::<false, 1>(
+                    let (gv1, uv1) = dot_pair_p23_vnni_nt::<false, 1>(
                         gb1.as_ptr(),
                         std::ptr::null(),
                         view.gate_scale_at(j2),
@@ -2242,7 +2365,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                 if j < j1 {
                     let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
                     let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                    let (gvals, uvals) = dot_pair_p23_best_nt::<false, 1>(
+                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<false, 1>(
                         gb.as_ptr(),
                         std::ptr::null(),
                         view.gate_scale_at(j),
@@ -2281,7 +2404,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                     let g_sc = view.gate_scale_at(j);
                     let u_sc = view.up_scale_at(j);
                     let dn_sc = view.dn_scale_at(j);
-                    let (gvals, uvals) = dot_pair_p23_best_nt::<false, NT>(
+                    let (gvals, uvals) = dot_pair_p23_vnni_nt::<false, NT>(
                         gb.as_ptr(),
                         std::ptr::null(),
                         g_sc,
@@ -2322,7 +2445,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
                 let g_sc = view.gate_scale_at(j);
                 let u_sc = view.up_scale_at(j);
                 let dn_sc = view.dn_scale_at(j);
-                let (gvals, uvals) = dot_pair_q4_best_nt::<NT>(
+                let (gvals, uvals) = dot_pair_q4_vnni_nt::<NT>(
                     gq.as_ptr(),
                     g_sc,
                     uq.as_ptr(),
@@ -2342,7 +2465,7 @@ unsafe fn run_dense_chunk_vnni_nt<const NT: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avxvnni")]
+#[target_feature(enable = "avx2,fma")]
 #[inline]
 unsafe fn axpy_p23_f32_one_masked<const Q3: bool>(
     b_ptr: *const u8,
@@ -2360,7 +2483,7 @@ unsafe fn axpy_p23_f32_one_masked<const Q3: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avxvnni")]
+#[target_feature(enable = "avx2,fma")]
 #[inline]
 unsafe fn axpy_q4_f32_one_masked(
     p: *const u8,
@@ -2586,67 +2709,338 @@ fn decode_tok_mask(tok_mask: u8, batch: usize) -> ([usize; Q4_MAX_BATCH], usize)
     (list, cnt)
 }
 
-#[inline(always)]
-fn dispatch_dot(
+// =========================================================================
+// Backend-Specific Hot-Loop Helpers (chosen once at the top level)
+// =========================================================================
+
+#[inline]
+fn stage1_dot_scalar(
     view: Qwen4ColdExpertView<'_>,
-    b2_or_q4: &[u8],
-    l1_opt: Option<&[u8]>,
+    j: usize,
     sc: f32,
     xq: &Qwen4QuantInputBatch,
     toks: &[usize],
-    use_vnni: bool,
-    use_evex: bool,
 ) -> [f32; Q4_MAX_BATCH] {
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = use_vnni;
-
     match view {
-        Qwen4ColdExpertView::Q2(_) => {
-            #[cfg(target_arch = "x86_64")]
-            if use_evex {
-                return unsafe {
-                    dot_p23_evex_masked::<false>(b2_or_q4.as_ptr(), std::ptr::null(), sc, xq, toks)
-                };
-            }
-            #[cfg(target_arch = "x86_64")]
-            if use_vnni {
-                return unsafe {
-                    dot_p23_best_masked::<false>(b2_or_q4.as_ptr(), std::ptr::null(), sc, xq, toks)
-                };
-            }
-            dot_p23_scalar_masked::<false>(b2_or_q4, None, sc, xq, toks)
+        Qwen4ColdExpertView::Q2(b2) => {
+            let row = Qwen4ColdExpertView::base2_gate_row(b2, j);
+            dot_p23_scalar_masked::<false>(row, None, sc, xq, toks)
         }
-        Qwen4ColdExpertView::Q3(_, _) => {
-            let l_sl = l1_opt.expect("Q3 requires LSB-1b row");
-            #[cfg(target_arch = "x86_64")]
-            if use_evex {
-                return unsafe {
-                    dot_p23_evex_masked::<true>(b2_or_q4.as_ptr(), l_sl.as_ptr(), sc, xq, toks)
-                };
-            }
-            #[cfg(target_arch = "x86_64")]
-            if use_vnni {
-                return unsafe {
-                    dot_p23_best_masked::<true>(b2_or_q4.as_ptr(), l_sl.as_ptr(), sc, xq, toks)
-                };
-            }
-            dot_p23_scalar_masked::<true>(b2_or_q4, Some(l_sl), sc, xq, toks)
+        Qwen4ColdExpertView::Q3(b2, l1) => {
+            let rb = Qwen4ColdExpertView::base2_gate_row(b2, j);
+            let rl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
+            dot_p23_scalar_masked::<true>(rb, Some(rl), sc, xq, toks)
         }
-        Qwen4ColdExpertView::Q4(_) => {
-            #[cfg(target_arch = "x86_64")]
-            if use_evex {
-                return unsafe { dot_q4_evex_masked(b2_or_q4.as_ptr(), sc, xq, toks) };
-            }
-            #[cfg(target_arch = "x86_64")]
-            if use_vnni {
-                return unsafe { dot_q4_best_masked(b2_or_q4.as_ptr(), sc, xq, toks) };
-            }
-            dot_q4_scalar_masked(b2_or_q4, sc, xq, toks)
+        Qwen4ColdExpertView::Q4(q4) => {
+            let row = Qwen4ColdExpertView::q4_gate_row(q4, j);
+            dot_q4_scalar_masked(row, sc, xq, toks)
         }
     }
 }
 
-// =========================================================================
+fn stage1_range_scalar(
+    r0: usize,
+    r1: usize,
+    experts: &[(Qwen4ColdExpertView<'_>, u8, [f32; Q4_MAX_BATCH])],
+    active_idx: &[usize],
+    tok_lists: &[[usize; Q4_MAX_BATCH]],
+    tok_lens: &[usize],
+    xq: &Qwen4QuantInputBatch,
+    g_base: *mut f32,
+    s_base: *mut (f32, u16),
+    swiglu_limit: Option<f32>,
+    batch: usize,
+) {
+    for global in r0..r1 {
+        let ei = global / Q4_MOE_INTER;
+        let j = global % Q4_MOE_INTER;
+        let view = experts[active_idx[ei]].0;
+        let toks = &tok_lists[ei][..tok_lens[ei]];
+        let imp = view.imp_at(j);
+        let sc = view.gate_scale_at(j);
+        let vals = stage1_dot_scalar(view, j, sc, xq, toks);
+        let mut max_sc = 0.0f32;
+        for &t in toks {
+            let gs = silu_maybe_clamped(vals[t], swiglu_limit);
+            unsafe {
+                *g_base.add((ei * batch + t) * Q4_MOE_INTER + j) = gs;
+            }
+            max_sc = max_sc.max(gs.abs() * imp);
+        }
+        unsafe {
+            *s_base.add(global) = (max_sc, j as u16);
+        }
+    }
+}
+
+macro_rules! define_stage1_range_simd {
+    ($(#[$attrs:meta])* fn $name:ident, $p23:ident, $q4:ident) => {
+        $(#[$attrs])*
+        unsafe fn $name(
+            r0: usize,
+            r1: usize,
+            experts: &[(Qwen4ColdExpertView<'_>, u8, [f32; Q4_MAX_BATCH])],
+            active_idx: &[usize],
+            tok_lists: &[[usize; Q4_MAX_BATCH]],
+            tok_lens: &[usize],
+            xq: &Qwen4QuantInputBatch,
+            g_base: *mut f32,
+            s_base: *mut (f32, u16),
+            swiglu_limit: Option<f32>,
+            batch: usize,
+        ) {
+            for global in r0..r1 {
+                let ei = global / Q4_MOE_INTER;
+                let j = global % Q4_MOE_INTER;
+                let view = experts[active_idx[ei]].0;
+                let toks = &tok_lists[ei][..tok_lens[ei]];
+                let imp = view.imp_at(j);
+                let sc = view.gate_scale_at(j);
+                let vals = match view {
+                    Qwen4ColdExpertView::Q2(b2) => {
+                        let row = Qwen4ColdExpertView::base2_gate_row(b2, j);
+                        $p23::<false>(row.as_ptr(), std::ptr::null(), sc, xq, toks)
+                    }
+                    Qwen4ColdExpertView::Q3(b2, l1) => {
+                        let rb = Qwen4ColdExpertView::base2_gate_row(b2, j);
+                        let rl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
+                        $p23::<true>(rb.as_ptr(), rl.as_ptr(), sc, xq, toks)
+                    }
+                    Qwen4ColdExpertView::Q4(q4) => {
+                        let row = Qwen4ColdExpertView::q4_gate_row(q4, j);
+                        $q4(row.as_ptr(), sc, xq, toks)
+                    }
+                };
+                let mut max_sc = 0.0f32;
+                for &t in toks {
+                    let gs = silu_maybe_clamped(vals[t], swiglu_limit);
+                    *g_base.add((ei * batch + t) * Q4_MOE_INTER + j) = gs;
+                    max_sc = max_sc.max(gs.abs() * imp);
+                }
+                *s_base.add(global) = (max_sc, j as u16);
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+define_stage1_range_simd!(
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    fn stage1_range_vex, dot_p23_vnni_masked, dot_q4_vnni_masked
+);
+
+#[cfg(target_arch = "x86_64")]
+define_stage1_range_simd!(
+    #[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+    fn stage1_range_evex, dot_p23_evex_masked, dot_q4_evex_masked
+);
+
+fn stage2_range_scalar(
+    i0: usize,
+    i1: usize,
+    experts: &[(Qwen4ColdExpertView<'_>, u8, [f32; Q4_MAX_BATCH])],
+    active_idx: &[usize],
+    tok_lists: &[[usize; Q4_MAX_BATCH]],
+    tok_lens: &[usize],
+    tasks: &[(u16, u16)],
+    xq: &Qwen4QuantInputBatch,
+    g_base: *const f32,
+    batch: usize,
+    local_p23: *mut f32,
+    local_q4: *mut f32,
+) {
+    let mut idx = i0;
+    while idx < i1 {
+        let ei = tasks[idx].0 as usize;
+        let j = tasks[idx].1 as usize;
+        let src = &experts[active_idx[ei]];
+        let view = src.0;
+        let weights = src.2;
+        let toks = &tok_lists[ei][..tok_lens[ei]];
+        let dn_sc = view.dn_scale_at(j);
+        let mut coeffs = [0.0f32; Q4_MAX_BATCH];
+        match view {
+            Qwen4ColdExpertView::Q2(b2) => {
+                let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                let uvals = dot_p23_scalar_masked::<false>(ub, None, view.up_scale_at(j), xq, toks);
+                for &t in toks {
+                    let gs = unsafe { *g_base.add((ei * batch + t) * Q4_MOE_INTER + j) };
+                    coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                }
+                let y = unsafe { std::slice::from_raw_parts_mut(local_p23, batch * Q4_HIDDEN) };
+                axpy_p23_scalar_masked::<false>(db, None, coeffs, toks, y);
+            }
+            Qwen4ColdExpertView::Q3(b2, l1) => {
+                let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
+                let uvals = dot_p23_scalar_masked::<true>(ub, Some(ul), view.up_scale_at(j), xq, toks);
+                for &t in toks {
+                    let gs = unsafe { *g_base.add((ei * batch + t) * Q4_MOE_INTER + j) };
+                    coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                }
+                let y = unsafe { std::slice::from_raw_parts_mut(local_p23, batch * Q4_HIDDEN) };
+                axpy_p23_scalar_masked::<true>(db, Some(dl), coeffs, toks, y);
+            }
+            Qwen4ColdExpertView::Q4(q4) => {
+                let (uq, dq) = Qwen4ColdExpertView::q4_neuron(q4, j);
+                let uvals = dot_q4_scalar_masked(uq, view.up_scale_at(j), xq, toks);
+                for &t in toks {
+                    let gs = unsafe { *g_base.add((ei * batch + t) * Q4_MOE_INTER + j) };
+                    coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                }
+                let y = unsafe { std::slice::from_raw_parts_mut(local_q4, batch * Q4_HIDDEN) };
+                axpy_q4_scalar_masked(dq, coeffs, toks, y);
+            }
+        }
+        idx += 1;
+    }
+}
+
+macro_rules! define_stage2_range_simd {
+    ($(#[$attrs:meta])* fn $name:ident, $p23_masked:ident, $q4_masked:ident) => {
+        $(#[$attrs])*
+        unsafe fn $name(
+            i0: usize,
+            i1: usize,
+            experts: &[(Qwen4ColdExpertView<'_>, u8, [f32; Q4_MAX_BATCH])],
+            active_idx: &[usize],
+            tok_lists: &[[usize; Q4_MAX_BATCH]],
+            tok_lens: &[usize],
+            tasks: &[(u16, u16)],
+            xq: &Qwen4QuantInputBatch,
+            g_base: *const f32,
+            batch: usize,
+            local_p23: *mut f32,
+            local_q4: *mut f32,
+        ) {
+            let mut idx = i0;
+            while idx < i1 {
+                let ei = tasks[idx].0 as usize;
+                let j = tasks[idx].1 as usize;
+                let src = &experts[active_idx[ei]];
+                let view = src.0;
+                let weights = src.2;
+                let toks = &tok_lists[ei][..tok_lens[ei]];
+                let dn_sc = view.dn_scale_at(j);
+                let mut coeffs = [0.0f32; Q4_MAX_BATCH];
+
+                // Fast 2-neuron fused axpy for the 70%-common NT == 1 Q3/Q2 case
+                if toks.len() == 1
+                    && idx + 1 < i1
+                    && tasks[idx + 1].0 as usize == ei
+                {
+                    let t0 = toks[0];
+                    let w0 = weights[t0];
+                    let j2 = tasks[idx + 1].1 as usize;
+                    match view {
+                        Qwen4ColdExpertView::Q3(b2, l1) => {
+                            let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                            let (ul0, dl0) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
+                            let uv0 = $p23_masked::<true>(
+                                ub0.as_ptr(), ul0.as_ptr(), view.up_scale_at(j), xq, toks,
+                            );
+                            let gs0 = *g_base.add((ei * batch + t0) * Q4_MOE_INTER + j);
+                            let c0 = gs0 * uv0[t0] * dn_sc * w0;
+
+                            let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
+                            let (ul1, dl1) = Qwen4ColdExpertView::lsb1_neuron(l1, j2);
+                            let uv1 = $p23_masked::<true>(
+                                ub1.as_ptr(), ul1.as_ptr(), view.up_scale_at(j2), xq, toks,
+                            );
+                            let gs1 = *g_base.add((ei * batch + t0) * Q4_MOE_INTER + j2);
+                            let c1 = gs1 * uv1[t0] * view.dn_scale_at(j2) * w0;
+
+                            axpy_p23_f32_two_nt1::<true>(
+                                db0.as_ptr(), dl0.as_ptr(), c0,
+                                db1.as_ptr(), dl1.as_ptr(), c1,
+                                local_p23.add(t0 * Q4_HIDDEN),
+                            );
+                            idx += 2;
+                            continue;
+                        }
+                        Qwen4ColdExpertView::Q2(b2) => {
+                            let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                            let uv0 = $p23_masked::<false>(
+                                ub0.as_ptr(), std::ptr::null(), view.up_scale_at(j), xq, toks,
+                            );
+                            let gs0 = *g_base.add((ei * batch + t0) * Q4_MOE_INTER + j);
+                            let c0 = gs0 * uv0[t0] * dn_sc * w0;
+
+                            let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
+                            let uv1 = $p23_masked::<false>(
+                                ub1.as_ptr(), std::ptr::null(), view.up_scale_at(j2), xq, toks,
+                            );
+                            let gs1 = *g_base.add((ei * batch + t0) * Q4_MOE_INTER + j2);
+                            let c1 = gs1 * uv1[t0] * view.dn_scale_at(j2) * w0;
+
+                            axpy_p23_f32_two_nt1::<false>(
+                                db0.as_ptr(), std::ptr::null(), c0,
+                                db1.as_ptr(), std::ptr::null(), c1,
+                                local_p23.add(t0 * Q4_HIDDEN),
+                            );
+                            idx += 2;
+                            continue;
+                        }
+                        Qwen4ColdExpertView::Q4(_) => {}
+                    }
+                }
+
+                match view {
+                    Qwen4ColdExpertView::Q2(b2) => {
+                        let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                        let uvals = $p23_masked::<false>(
+                            ub.as_ptr(), std::ptr::null(), view.up_scale_at(j), xq, toks,
+                        );
+                        for &t in toks {
+                            let gs = *g_base.add((ei * batch + t) * Q4_MOE_INTER + j);
+                            coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                        }
+                        axpy_p23_f32_one_masked::<false>(
+                            db.as_ptr(), std::ptr::null(), coeffs, toks, local_p23,
+                        );
+                    }
+                    Qwen4ColdExpertView::Q3(b2, l1) => {
+                        let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                        let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
+                        let uvals = $p23_masked::<true>(
+                            ub.as_ptr(), ul.as_ptr(), view.up_scale_at(j), xq, toks,
+                        );
+                        for &t in toks {
+                            let gs = *g_base.add((ei * batch + t) * Q4_MOE_INTER + j);
+                            coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                        }
+                        axpy_p23_f32_one_masked::<true>(
+                            db.as_ptr(), dl.as_ptr(), coeffs, toks, local_p23,
+                        );
+                    }
+                    Qwen4ColdExpertView::Q4(q4) => {
+                        let (uq, dq) = Qwen4ColdExpertView::q4_neuron(q4, j);
+                        let uvals = $q4_masked(uq.as_ptr(), view.up_scale_at(j), xq, toks);
+                        for &t in toks {
+                            let gs = *g_base.add((ei * batch + t) * Q4_MOE_INTER + j);
+                            coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                        }
+                        axpy_q4_f32_one_masked(dq.as_ptr(), coeffs, toks, local_q4);
+                    }
+                }
+                idx += 1;
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+define_stage2_range_simd!(
+    #[target_feature(enable = "avx2,fma,avxvnni")]
+    fn stage2_range_vex, dot_p23_vnni_masked, dot_q4_vnni_masked
+);
+
+#[cfg(target_arch = "x86_64")]
+define_stage2_range_simd!(
+    #[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
+    fn stage2_range_evex, dot_p23_evex_masked, dot_q4_evex_masked
+);
+
 // Public Cold-RAM MoE Execution Entry Points
 // =========================================================================
 
@@ -2679,7 +3073,36 @@ pub fn run_qwen4_cold_experts_masked_add(
     });
 }
 
+/// Simple entry point with an explicitly forced backend (validated against the real CPU).
+/// Intended for tests and benchmarks; unsupported forced backends panic with the missing ISA list.
+#[allow(clippy::too_many_arguments)]
+pub fn run_qwen4_cold_experts_masked_add_with_backend(
+    pool: &CpuSpinPool,
+    experts: &[(Qwen4ColdExpertView<'_>, u8, [f32; Q4_MAX_BATCH])],
+    xq: &Qwen4QuantInputBatch,
+    keep_k: usize,
+    n_threads: usize,
+    backend: CpuColdBackend,
+    y_rot_out: &mut [f32],
+) {
+    QWEN4_TLS_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+            pool,
+            &mut scratch,
+            experts,
+            xq,
+            keep_k,
+            n_threads,
+            None,
+            backend,
+            y_rot_out,
+        );
+    });
+}
+
 /// Configured zero-allocation entry point with explicit `Qwen4CpuScratch` and optional `swiglu_limit`.
+/// Backend is resolved once here: `FLACT_CPU_BACKEND=scalar|vex256|evex256|auto` or auto-selection.
 #[allow(clippy::too_many_arguments)]
 pub fn run_qwen4_cold_experts_masked_add_with_scratch(
     pool: &CpuSpinPool,
@@ -2689,6 +3112,63 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
     keep_k: usize,
     n_threads: usize,
     swiglu_limit: Option<f32>,
+    y_rot_out: &mut [f32],
+) {
+    let backend = resolve_cpu_cold_backend();
+    run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+        pool,
+        scratch,
+        experts,
+        xq,
+        keep_k,
+        n_threads,
+        swiglu_limit,
+        backend,
+        y_rot_out,
+    );
+}
+
+/// Configured zero-allocation entry point with an explicitly forced backend.
+/// The backend is validated against the real CPU once at the top level; the hot loops
+/// then use that backend without any per-row ISA detection.
+#[allow(clippy::too_many_arguments)]
+pub fn run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+    pool: &CpuSpinPool,
+    scratch: &mut Qwen4CpuScratch,
+    experts: &[(Qwen4ColdExpertView<'_>, u8, [f32; Q4_MAX_BATCH])],
+    xq: &Qwen4QuantInputBatch,
+    keep_k: usize,
+    n_threads: usize,
+    swiglu_limit: Option<f32>,
+    backend: CpuColdBackend,
+    y_rot_out: &mut [f32],
+) {
+    if let Err(e) = backend.validate(CpuIsaFeatures::detect()) {
+        panic!("forced CPU cold backend is not supported on this CPU: {e}");
+    }
+    run_qwen4_cold_experts_masked_add_impl(
+        pool,
+        scratch,
+        experts,
+        xq,
+        keep_k,
+        n_threads,
+        swiglu_limit,
+        backend,
+        y_rot_out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen4_cold_experts_masked_add_impl(
+    pool: &CpuSpinPool,
+    scratch: &mut Qwen4CpuScratch,
+    experts: &[(Qwen4ColdExpertView<'_>, u8, [f32; Q4_MAX_BATCH])],
+    xq: &Qwen4QuantInputBatch,
+    keep_k: usize,
+    n_threads: usize,
+    swiglu_limit: Option<f32>,
+    backend: CpuColdBackend,
     y_rot_out: &mut [f32],
 ) {
     let batch = xq.batch;
@@ -2731,8 +3211,6 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
     let nt = n_threads.min(pool.max_threads()).max(1);
     let k = keep_k.min(Q4_MOE_INTER);
     let total_rows = n_exp * Q4_MOE_INTER;
-    let use_vnni = has_avx_vnni();
-    let use_evex = use_vnni && has_avx512_vnni();
     let stride_y = batch * Q4_HIDDEN;
 
     // =================================================================
@@ -2776,24 +3254,30 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
                 &mut []
             };
 
-            loop {
-                let g0 = next_n.fetch_add(chunk, Ordering::Relaxed);
-                if g0 >= total_rows {
-                    break;
-                }
-                let ei = g0 / Q4_MOE_INTER;
-                let j0 = g0 % Q4_MOE_INTER;
-                let j1 = (j0 + chunk).min(Q4_MOE_INTER);
-                let src = &experts[active_idx_ref[ei]];
-                let view = src.0;
-                let weights = src.2;
-                let toks = &tok_lists_ref[ei][..tok_lens_ref[ei]];
+            // Backend is matched once per worker, outside the chunk loop.
+            macro_rules! dense_chunk_fetch {
+                () => {{
+                    let g0 = next_n.fetch_add(chunk, Ordering::Relaxed);
+                    if g0 >= total_rows {
+                        break;
+                    }
+                    let ei = g0 / Q4_MOE_INTER;
+                    let j0 = g0 % Q4_MOE_INTER;
+                    let j1 = (j0 + chunk).min(Q4_MOE_INTER);
+                    let src = &experts[active_idx_ref[ei]];
+                    let view = src.0;
+                    let weights = src.2;
+                    let toks = &tok_lists_ref[ei][..tok_lens_ref[ei]];
+                    (view, weights, toks, j0, j1)
+                }};
+            }
 
+            match backend {
                 #[cfg(target_arch = "x86_64")]
-                if use_vnni {
-                    unsafe {
-                        if use_evex {
-                          match toks.len() {
+                CpuColdBackend::Evex256 => unsafe {
+                    loop {
+                        let (view, weights, toks, j0, j1) = dense_chunk_fetch!();
+                        match toks.len() {
                             1 => run_dense_chunk_evex_nt::<1>(
                                 view, weights, xq, toks, j0, j1, swiglu_limit,
                                 local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
@@ -2810,102 +3294,82 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
                                 view, weights, xq, toks, j0, j1, swiglu_limit,
                                 local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
                             ),
-                          }
-                          continue;
                         }
+                    }
+                },
+                #[cfg(target_arch = "x86_64")]
+                CpuColdBackend::Vex256 => unsafe {
+                    loop {
+                        let (view, weights, toks, j0, j1) = dense_chunk_fetch!();
                         match toks.len() {
-                            1 => run_dense_chunk_vnni_nt::<1>(
-                                view,
-                                weights,
-                                xq,
-                                toks,
-                                j0,
-                                j1,
-                                swiglu_limit,
-                                local_p23.as_mut_ptr(),
-                                local_q4.as_mut_ptr(),
+                            1 => run_dense_chunk_vex_nt::<1>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
                             ),
-                            2 => run_dense_chunk_vnni_nt::<2>(
-                                view,
-                                weights,
-                                xq,
-                                toks,
-                                j0,
-                                j1,
-                                swiglu_limit,
-                                local_p23.as_mut_ptr(),
-                                local_q4.as_mut_ptr(),
+                            2 => run_dense_chunk_vex_nt::<2>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
                             ),
-                            3 => run_dense_chunk_vnni_nt::<3>(
-                                view,
-                                weights,
-                                xq,
-                                toks,
-                                j0,
-                                j1,
-                                swiglu_limit,
-                                local_p23.as_mut_ptr(),
-                                local_q4.as_mut_ptr(),
+                            3 => run_dense_chunk_vex_nt::<3>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
                             ),
-                            _ => run_dense_chunk_vnni_nt::<4>(
-                                view,
-                                weights,
-                                xq,
-                                toks,
-                                j0,
-                                j1,
-                                swiglu_limit,
-                                local_p23.as_mut_ptr(),
-                                local_q4.as_mut_ptr(),
+                            _ => run_dense_chunk_vex_nt::<4>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
                             ),
                         }
                     }
-                    continue;
+                },
+                #[cfg(not(target_arch = "x86_64"))]
+                CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => {
+                    unreachable!("SIMD backend selected on non-x86_64")
                 }
-
-                // Portable bit-compatible scalar dense path
-                for j in j0..j1 {
-                    let g_sc = view.gate_scale_at(j);
-                    let u_sc = view.up_scale_at(j);
-                    let dn_sc = view.dn_scale_at(j);
-                    let mut coeffs = [0.0f32; Q4_MAX_BATCH];
-                    match view {
-                        Qwen4ColdExpertView::Q2(b2) => {
-                            let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                            let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                            let gvals = dot_p23_scalar_masked::<false>(gb, None, g_sc, xq, toks);
-                            let uvals = dot_p23_scalar_masked::<false>(ub, None, u_sc, xq, toks);
-                            for &t in toks {
-                                let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
-                                coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                CpuColdBackend::Scalar => {
+                    loop {
+                        let (view, weights, toks, j0, j1) = dense_chunk_fetch!();
+                        for j in j0..j1 {
+                            let g_sc = view.gate_scale_at(j);
+                            let u_sc = view.up_scale_at(j);
+                            let dn_sc = view.dn_scale_at(j);
+                            let mut coeffs = [0.0f32; Q4_MAX_BATCH];
+                            match view {
+                                Qwen4ColdExpertView::Q2(b2) => {
+                                    let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
+                                    let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                                    let gvals = dot_p23_scalar_masked::<false>(gb, None, g_sc, xq, toks);
+                                    let uvals = dot_p23_scalar_masked::<false>(ub, None, u_sc, xq, toks);
+                                    for &t in toks {
+                                        let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
+                                        coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                                    }
+                                    axpy_p23_scalar_masked::<false>(db, None, coeffs, toks, local_p23);
+                                }
+                                Qwen4ColdExpertView::Q3(b2, l1) => {
+                                    let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
+                                    let gl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
+                                    let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
+                                    let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
+                                    let gvals = dot_p23_scalar_masked::<true>(gb, Some(gl), g_sc, xq, toks);
+                                    let uvals = dot_p23_scalar_masked::<true>(ub, Some(ul), u_sc, xq, toks);
+                                    for &t in toks {
+                                        let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
+                                        coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                                    }
+                                    axpy_p23_scalar_masked::<true>(db, Some(dl), coeffs, toks, local_p23);
+                                }
+                                Qwen4ColdExpertView::Q4(q4) => {
+                                    let gq = Qwen4ColdExpertView::q4_gate_row(q4, j);
+                                    let (uq, dq) = Qwen4ColdExpertView::q4_neuron(q4, j);
+                                    let gvals = dot_q4_scalar_masked(gq, g_sc, xq, toks);
+                                    let uvals = dot_q4_scalar_masked(uq, u_sc, xq, toks);
+                                    for &t in toks {
+                                        let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
+                                        coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
+                                    }
+                                    axpy_q4_scalar_masked(dq, coeffs, toks, local_q4);
+                                }
                             }
-                            axpy_p23_scalar_masked::<false>(db, None, coeffs, toks, local_p23);
-                        }
-                        Qwen4ColdExpertView::Q3(b2, l1) => {
-                            let gb = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                            let gl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
-                            let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                            let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                            let gvals =
-                                dot_p23_scalar_masked::<true>(gb, Some(gl), g_sc, xq, toks);
-                            let uvals =
-                                dot_p23_scalar_masked::<true>(ub, Some(ul), u_sc, xq, toks);
-                            for &t in toks {
-                                let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
-                                coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
-                            }
-                            axpy_p23_scalar_masked::<true>(db, Some(dl), coeffs, toks, local_p23);
-                        }
-                        Qwen4ColdExpertView::Q4(q4) => {
-                            let gq = Qwen4ColdExpertView::q4_gate_row(q4, j);
-                            let (uq, dq) = Qwen4ColdExpertView::q4_neuron(q4, j);
-                            let gvals = dot_q4_scalar_masked(gq, g_sc, xq, toks);
-                            let uvals = dot_q4_scalar_masked(uq, u_sc, xq, toks);
-                            for &t in toks {
-                                let gs = silu_maybe_clamped(gvals[t], swiglu_limit);
-                                coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
-                            }
-                            axpy_q4_scalar_masked(dq, coeffs, toks, local_q4);
                         }
                     }
                 }
@@ -2924,91 +3388,80 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
         let s_base = scratch.scores.as_mut_ptr() as usize;
         let t_base = scratch.tasks.as_mut_ptr() as usize;
 
-        // Stage 1: Unified Gate Projection + Exact SiLU + Importance Score
+        // Stage 1: Unified Gate Projection + Exact SiLU + Importance Score.
+        // Backend is matched once per worker/chunk; range helpers contain the hot row loops.
         if n_exp <= 2 {
             pool.run(nt, &|tid, n_act| {
                 let r0 = (tid * total_rows) / n_act;
                 let r1 = ((tid + 1) * total_rows) / n_act;
-                let g_ptr = g_base as *mut f32;
-                let s_ptr = s_base as *mut (f32, u16);
-                for global in r0..r1 {
-                    let ei = global / Q4_MOE_INTER;
-                    let j = global % Q4_MOE_INTER;
-                    let view = experts[active_idx_ref[ei]].0;
-                    let toks = &tok_lists_ref[ei][..tok_lens_ref[ei]];
-                    let imp = view.imp_at(j);
-                    let sc = view.gate_scale_at(j);
-                    let vals = match view {
-                        Qwen4ColdExpertView::Q2(b2) => {
-                            let row = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                            dispatch_dot(view, row, None, sc, xq, toks, use_vnni, use_evex)
-                        }
-                        Qwen4ColdExpertView::Q3(b2, l1) => {
-                            let rb = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                            let rl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
-                            dispatch_dot(view, rb, Some(rl), sc, xq, toks, use_vnni, use_evex)
-                        }
-                        Qwen4ColdExpertView::Q4(q4) => {
-                            let row = Qwen4ColdExpertView::q4_gate_row(q4, j);
-                            dispatch_dot(view, row, None, sc, xq, toks, use_vnni, use_evex)
-                        }
-                    };
-                    let mut max_sc = 0.0f32;
-                    for &t in toks {
-                        let gs = silu_maybe_clamped(vals[t], swiglu_limit);
-                        unsafe {
-                            *g_ptr.add((ei * batch + t) * Q4_MOE_INTER + j) = gs;
-                        }
-                        max_sc = max_sc.max(gs.abs() * imp);
+                match backend {
+                    #[cfg(target_arch = "x86_64")]
+                    CpuColdBackend::Evex256 => unsafe {
+                        stage1_range_evex(
+                            r0, r1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                            xq, g_base as *mut f32, s_base as *mut (f32, u16), swiglu_limit, batch,
+                        );
+                    },
+                    #[cfg(target_arch = "x86_64")]
+                    CpuColdBackend::Vex256 => unsafe {
+                        stage1_range_vex(
+                            r0, r1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                            xq, g_base as *mut f32, s_base as *mut (f32, u16), swiglu_limit, batch,
+                        );
+                    },
+                    #[cfg(not(target_arch = "x86_64"))]
+                    CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => {
+                        unreachable!("SIMD backend selected on non-x86_64")
                     }
-                    unsafe {
-                        *s_ptr.add(global) = (max_sc, j as u16);
+                    CpuColdBackend::Scalar => {
+                        stage1_range_scalar(
+                            r0, r1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                            xq, g_base as *mut f32, s_base as *mut (f32, u16), swiglu_limit, batch,
+                        );
                     }
                 }
             });
         } else {
             let next_r = AtomicUsize::new(0);
             pool.run(nt, &|_tid, _| {
-                let g_ptr = g_base as *mut f32;
-                let s_ptr = s_base as *mut (f32, u16);
-                loop {
-                    let r0 = next_r.fetch_add(16, Ordering::Relaxed);
-                    if r0 >= total_rows {
-                        break;
-                    }
-                    let r1 = (r0 + 16).min(total_rows);
-                    for global in r0..r1 {
-                        let ei = global / Q4_MOE_INTER;
-                        let j = global % Q4_MOE_INTER;
-                        let view = experts[active_idx_ref[ei]].0;
-                        let toks = &tok_lists_ref[ei][..tok_lens_ref[ei]];
-                        let imp = view.imp_at(j);
-                        let sc = view.gate_scale_at(j);
-                        let vals = match view {
-                            Qwen4ColdExpertView::Q2(b2) => {
-                                let row = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                                dispatch_dot(view, row, None, sc, xq, toks, use_vnni, use_evex)
-                            }
-                            Qwen4ColdExpertView::Q3(b2, l1) => {
-                                let rb = Qwen4ColdExpertView::base2_gate_row(b2, j);
-                                let rl = Qwen4ColdExpertView::lsb1_gate_row(l1, j);
-                                dispatch_dot(view, rb, Some(rl), sc, xq, toks, use_vnni, use_evex)
-                            }
-                            Qwen4ColdExpertView::Q4(q4) => {
-                                let row = Qwen4ColdExpertView::q4_gate_row(q4, j);
-                                dispatch_dot(view, row, None, sc, xq, toks, use_vnni, use_evex)
-                            }
-                        };
-                        let mut max_sc = 0.0f32;
-                        for &t in toks {
-                            let gs = silu_maybe_clamped(vals[t], swiglu_limit);
-                            unsafe {
-                                *g_ptr.add((ei * batch + t) * Q4_MOE_INTER + j) = gs;
-                            }
-                            max_sc = max_sc.max(gs.abs() * imp);
+                match backend {
+                    #[cfg(target_arch = "x86_64")]
+                    CpuColdBackend::Evex256 => unsafe {
+                        loop {
+                            let r0 = next_r.fetch_add(16, Ordering::Relaxed);
+                            if r0 >= total_rows { break; }
+                            let r1 = (r0 + 16).min(total_rows);
+                            stage1_range_evex(
+                                r0, r1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                                xq, g_base as *mut f32, s_base as *mut (f32, u16), swiglu_limit, batch,
+                            );
                         }
-                        unsafe {
-                            *s_ptr.add(global) = (max_sc, j as u16);
+                    },
+                    #[cfg(target_arch = "x86_64")]
+                    CpuColdBackend::Vex256 => unsafe {
+                        loop {
+                            let r0 = next_r.fetch_add(16, Ordering::Relaxed);
+                            if r0 >= total_rows { break; }
+                            let r1 = (r0 + 16).min(total_rows);
+                            stage1_range_vex(
+                                r0, r1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                                xq, g_base as *mut f32, s_base as *mut (f32, u16), swiglu_limit, batch,
+                            );
+                        }
+                    },
+                    #[cfg(not(target_arch = "x86_64"))]
+                    CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => {
+                        unreachable!("SIMD backend selected on non-x86_64")
+                    }
+                    CpuColdBackend::Scalar => {
+                        loop {
+                            let r0 = next_r.fetch_add(16, Ordering::Relaxed);
+                            if r0 >= total_rows { break; }
+                            let r1 = (r0 + 16).min(total_rows);
+                            stage1_range_scalar(
+                                r0, r1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                                xq, g_base as *mut f32, s_base as *mut (f32, u16), swiglu_limit, batch,
+                            );
                         }
                     }
                 }
@@ -3083,252 +3536,56 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
             };
             let g_ptr = g_base as *const f32;
 
-            loop {
-                let i0 = next_t.fetch_add(task_chunk, Ordering::Relaxed);
-                if i0 >= tasks_len {
-                    break;
+            // Backend is matched once per worker; range helpers process one task chunk.
+            macro_rules! stage2_fetch_chunk {
+                () => {{
+                    let i0 = next_t.fetch_add(task_chunk, Ordering::Relaxed);
+                    if i0 >= tasks_len {
+                        break;
+                    }
+                    (i0, (i0 + task_chunk).min(tasks_len))
+                }};
+            }
+
+            match backend {
+                #[cfg(target_arch = "x86_64")]
+                CpuColdBackend::Evex256 => unsafe {
+                    loop {
+                        let (i0, i1) = stage2_fetch_chunk!();
+                        if i0 >= i1 { continue; }
+                        stage2_range_evex(
+                            i0, i1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                            tasks_ref, xq, g_ptr, batch,
+                            local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                        );
+                    }
+                },
+                #[cfg(target_arch = "x86_64")]
+                CpuColdBackend::Vex256 => unsafe {
+                    loop {
+                        let (i0, i1) = stage2_fetch_chunk!();
+                        if i0 >= i1 { continue; }
+                        stage2_range_vex(
+                            i0, i1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                            tasks_ref, xq, g_ptr, batch,
+                            local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                        );
+                    }
+                },
+                #[cfg(not(target_arch = "x86_64"))]
+                CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => {
+                    unreachable!("SIMD backend selected on non-x86_64")
                 }
-                let i1 = (i0 + task_chunk).min(tasks_len);
-                let mut idx = i0;
-                while idx < i1 {
-                    let ei = tasks_ref[idx].0 as usize;
-                    let j = tasks_ref[idx].1 as usize;
-                    let src = &experts[active_idx_ref[ei]];
-                    let view = src.0;
-                    let weights = src.2;
-                    let toks = &tok_lists_ref[ei][..tok_lens_ref[ei]];
-                    let dn_sc = view.dn_scale_at(j);
-                    let mut coeffs = [0.0f32; Q4_MAX_BATCH];
-
-                    #[cfg(target_arch = "x86_64")]
-                    if use_vnni {
-                        // Fast 2-neuron fused axpy for the 70%-common NT == 1 Q3/Q2 case
-                        if toks.len() == 1
-                            && idx + 1 < i1
-                            && tasks_ref[idx + 1].0 as usize == ei
-                        {
-                            let t0 = toks[0];
-                            let w0 = weights[t0];
-                            let j2 = tasks_ref[idx + 1].1 as usize;
-                            match view {
-                                Qwen4ColdExpertView::Q3(b2, l1) => {
-                                    let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                                    let (ul0, dl0) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                                    let uv0 = unsafe {
-                                        dot_p23_best_nt::<true, 1>(
-                                            ub0.as_ptr(),
-                                            ul0.as_ptr(),
-                                            view.up_scale_at(j),
-                                            xq,
-                                            toks,
-                                        )
-                                    };
-                                    let gs0 =
-                                        unsafe { *g_ptr.add((ei * batch + t0) * Q4_MOE_INTER + j) };
-                                    let c0 = gs0 * uv0[t0] * dn_sc * w0;
-
-                                    let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
-                                    let (ul1, dl1) = Qwen4ColdExpertView::lsb1_neuron(l1, j2);
-                                    let uv1 = unsafe {
-                                        dot_p23_best_nt::<true, 1>(
-                                            ub1.as_ptr(),
-                                            ul1.as_ptr(),
-                                            view.up_scale_at(j2),
-                                            xq,
-                                            toks,
-                                        )
-                                    };
-                                    let gs1 = unsafe {
-                                        *g_ptr.add((ei * batch + t0) * Q4_MOE_INTER + j2)
-                                    };
-                                    let c1 = gs1 * uv1[t0] * view.dn_scale_at(j2) * w0;
-
-                                    unsafe {
-                                        axpy_p23_f32_two_nt1::<true>(
-                                            db0.as_ptr(),
-                                            dl0.as_ptr(),
-                                            c0,
-                                            db1.as_ptr(),
-                                            dl1.as_ptr(),
-                                            c1,
-                                            local_p23.as_mut_ptr().add(t0 * Q4_HIDDEN),
-                                        );
-                                    }
-                                    idx += 2;
-                                    continue;
-                                }
-                                Qwen4ColdExpertView::Q2(b2) => {
-                                    let (ub0, db0) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                                    let uv0 = unsafe {
-                                        dot_p23_best_nt::<false, 1>(
-                                            ub0.as_ptr(),
-                                            std::ptr::null(),
-                                            view.up_scale_at(j),
-                                            xq,
-                                            toks,
-                                        )
-                                    };
-                                    let gs0 =
-                                        unsafe { *g_ptr.add((ei * batch + t0) * Q4_MOE_INTER + j) };
-                                    let c0 = gs0 * uv0[t0] * dn_sc * w0;
-
-                                    let (ub1, db1) = Qwen4ColdExpertView::base2_neuron(b2, j2);
-                                    let uv1 = unsafe {
-                                        dot_p23_best_nt::<false, 1>(
-                                            ub1.as_ptr(),
-                                            std::ptr::null(),
-                                            view.up_scale_at(j2),
-                                            xq,
-                                            toks,
-                                        )
-                                    };
-                                    let gs1 = unsafe {
-                                        *g_ptr.add((ei * batch + t0) * Q4_MOE_INTER + j2)
-                                    };
-                                    let c1 = gs1 * uv1[t0] * view.dn_scale_at(j2) * w0;
-
-                                    unsafe {
-                                        axpy_p23_f32_two_nt1::<false>(
-                                            db0.as_ptr(),
-                                            std::ptr::null(),
-                                            c0,
-                                            db1.as_ptr(),
-                                            std::ptr::null(),
-                                            c1,
-                                            local_p23.as_mut_ptr().add(t0 * Q4_HIDDEN),
-                                        );
-                                    }
-                                    idx += 2;
-                                    continue;
-                                }
-                                Qwen4ColdExpertView::Q4(_) => {}
-                            }
-                        }
-                        match view {
-                            Qwen4ColdExpertView::Q2(b2) => {
-                                let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                                let uvals = unsafe {
-                                    dot_p23_best_masked::<false>(
-                                        ub.as_ptr(),
-                                        std::ptr::null(),
-                                        view.up_scale_at(j),
-                                        xq,
-                                        toks,
-                                    )
-                                };
-                                for &t in toks {
-                                    let gs =
-                                        unsafe { *g_ptr.add((ei * batch + t) * Q4_MOE_INTER + j) };
-                                    coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
-                                }
-                                unsafe {
-                                    axpy_p23_f32_one_masked::<false>(
-                                        db.as_ptr(),
-                                        std::ptr::null(),
-                                        coeffs,
-                                        toks,
-                                        local_p23.as_mut_ptr(),
-                                    );
-                                }
-                            }
-                            Qwen4ColdExpertView::Q3(b2, l1) => {
-                                let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                                let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                                let uvals = unsafe {
-                                    dot_p23_best_masked::<true>(
-                                        ub.as_ptr(),
-                                        ul.as_ptr(),
-                                        view.up_scale_at(j),
-                                        xq,
-                                        toks,
-                                    )
-                                };
-                                for &t in toks {
-                                    let gs =
-                                        unsafe { *g_ptr.add((ei * batch + t) * Q4_MOE_INTER + j) };
-                                    coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
-                                }
-                                unsafe {
-                                    axpy_p23_f32_one_masked::<true>(
-                                        db.as_ptr(),
-                                        dl.as_ptr(),
-                                        coeffs,
-                                        toks,
-                                        local_p23.as_mut_ptr(),
-                                    );
-                                }
-                            }
-                            Qwen4ColdExpertView::Q4(q4) => {
-                                let (uq, dq) = Qwen4ColdExpertView::q4_neuron(q4, j);
-                                let uvals = unsafe {
-                                    dot_q4_best_masked(uq.as_ptr(), view.up_scale_at(j), xq, toks)
-                                };
-                                for &t in toks {
-                                    let gs =
-                                        unsafe { *g_ptr.add((ei * batch + t) * Q4_MOE_INTER + j) };
-                                    coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
-                                }
-                                unsafe {
-                                    axpy_q4_f32_one_masked(
-                                        dq.as_ptr(),
-                                        coeffs,
-                                        toks,
-                                        local_q4.as_mut_ptr(),
-                                    );
-                                }
-                            }
-                        }
-                        idx += 1;
-                        continue;
+                CpuColdBackend::Scalar => {
+                    loop {
+                        let (i0, i1) = stage2_fetch_chunk!();
+                        if i0 >= i1 { continue; }
+                        stage2_range_scalar(
+                            i0, i1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                            tasks_ref, xq, g_ptr, batch,
+                            local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                        );
                     }
-
-                    // Portable bit-compatible scalar path
-                    match view {
-                        Qwen4ColdExpertView::Q2(b2) => {
-                            let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                            let uvals = dot_p23_scalar_masked::<false>(
-                                ub,
-                                None,
-                                view.up_scale_at(j),
-                                xq,
-                                toks,
-                            );
-                            for &t in toks {
-                                let gs =
-                                    unsafe { *g_ptr.add((ei * batch + t) * Q4_MOE_INTER + j) };
-                                coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
-                            }
-                            axpy_p23_scalar_masked::<false>(db, None, coeffs, toks, local_p23);
-                        }
-                        Qwen4ColdExpertView::Q3(b2, l1) => {
-                            let (ub, db) = Qwen4ColdExpertView::base2_neuron(b2, j);
-                            let (ul, dl) = Qwen4ColdExpertView::lsb1_neuron(l1, j);
-                            let uvals = dot_p23_scalar_masked::<true>(
-                                ub,
-                                Some(ul),
-                                view.up_scale_at(j),
-                                xq,
-                                toks,
-                            );
-                            for &t in toks {
-                                let gs =
-                                    unsafe { *g_ptr.add((ei * batch + t) * Q4_MOE_INTER + j) };
-                                coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
-                            }
-                            axpy_p23_scalar_masked::<true>(db, Some(dl), coeffs, toks, local_p23);
-                        }
-                        Qwen4ColdExpertView::Q4(q4) => {
-                            let (uq, dq) = Qwen4ColdExpertView::q4_neuron(q4, j);
-                            let uvals = dot_q4_scalar_masked(uq, view.up_scale_at(j), xq, toks);
-                            for &t in toks {
-                                let gs =
-                                    unsafe { *g_ptr.add((ei * batch + t) * Q4_MOE_INTER + j) };
-                                coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
-                            }
-                            axpy_q4_scalar_masked(dq, coeffs, toks, local_q4);
-                        }
-                    }
-                    idx += 1;
                 }
             }
         });
@@ -3338,7 +3595,7 @@ pub fn run_qwen4_cold_experts_masked_add_with_scratch(
     // Stage 3: Fused AVX2 Thread Partial Reduction + Canonical Unpermute
     // -----------------------------------------------------------------
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if CpuIsaFeatures::detect().avx2 {
         if has_p23 {
             unsafe {
                 stage3_reduce_unpermute_p23_avx2(&scratch.partials_p23, nt, batch, y_rot_out);
@@ -5088,7 +5345,7 @@ mod tests {
 
         // Also isolate pure dot_pair vs pure axpy vs Stage 3 on single-thread & 12-thread!
         #[cfg(target_arch = "x86_64")]
-        if has_avx_vnni() {
+        if CpuColdBackend::Vex256.supports(CpuIsaFeatures::detect()) {
             let pool12 = CpuSpinPool::new(12);
             let t_dot = Instant::now();
             for l in 0..32 {
@@ -5189,63 +5446,344 @@ mod tests {
         }
     }
     #[test]
+    fn backend_selection_synthetic_features() {
+        let zen4 = CpuIsaFeatures {
+            avx2: true, fma: true, avx_vnni: false,
+            avx512f: true, avx512vl: true, avx512_vnni: true,
+        };
+        assert_eq!(CpuColdBackend::select(zen4), CpuColdBackend::Evex256);
+        assert!(CpuColdBackend::Evex256.supports(zen4));
+        assert!(!CpuColdBackend::Vex256.supports(zen4));
+        assert!(CpuColdBackend::Vex256.validate(zen4).is_err());
+        assert!(CpuColdBackend::Scalar.supports(zen4));
+        assert!(CpuColdBackend::Evex256.validate(zen4).is_ok());
+
+        let intel_avx_vnni = CpuIsaFeatures {
+            avx2: true, fma: true, avx_vnni: true,
+            avx512f: false, avx512vl: false, avx512_vnni: false,
+        };
+        assert_eq!(CpuColdBackend::select(intel_avx_vnni), CpuColdBackend::Vex256);
+        assert!(CpuColdBackend::Vex256.supports(intel_avx_vnni));
+        assert!(!CpuColdBackend::Evex256.supports(intel_avx_vnni));
+        assert!(CpuColdBackend::Evex256.validate(intel_avx_vnni).is_err());
+
+        let avx512_vnni_only = CpuIsaFeatures {
+            avx2: true, fma: true, avx_vnni: false,
+            avx512f: true, avx512vl: true, avx512_vnni: true,
+        };
+        assert_eq!(CpuColdBackend::select(avx512_vnni_only), CpuColdBackend::Evex256);
+
+        let both_vnni = CpuIsaFeatures {
+            avx2: true, fma: true, avx_vnni: true,
+            avx512f: true, avx512vl: true, avx512_vnni: true,
+        };
+        assert_eq!(CpuColdBackend::select(both_vnni), CpuColdBackend::Evex256);
+
+        let avx2_only = CpuIsaFeatures {
+            avx2: true, fma: true, avx_vnni: false,
+            avx512f: false, avx512vl: false, avx512_vnni: false,
+        };
+        assert_eq!(CpuColdBackend::select(avx2_only), CpuColdBackend::Scalar);
+        assert!(!CpuColdBackend::Vex256.supports(avx2_only));
+        assert!(!CpuColdBackend::Evex256.supports(avx2_only));
+
+        let no_fma = CpuIsaFeatures { fma: false, ..zen4 };
+        assert_eq!(CpuColdBackend::select(no_fma), CpuColdBackend::Scalar);
+        assert!(CpuColdBackend::Evex256.validate(no_fma).unwrap_err().contains("fma"));
+        let no_avx2 = CpuIsaFeatures { avx2: false, ..zen4 };
+        assert_eq!(CpuColdBackend::select(no_avx2), CpuColdBackend::Scalar);
+        assert!(CpuColdBackend::Evex256.validate(no_avx2).unwrap_err().contains("avx2"));
+
+        for b in CpuColdBackend::ALL {
+            assert_eq!(CpuColdBackend::from_name(b.name()), Some(b));
+            assert_eq!(CpuColdBackend::from_name(&b.name().to_uppercase()), Some(b));
+        }
+        assert_eq!(CpuColdBackend::from_name("vex"), Some(CpuColdBackend::Vex256));
+        assert_eq!(CpuColdBackend::from_name("evex"), Some(CpuColdBackend::Evex256));
+        assert!(CpuColdBackend::from_name("bogus").is_none());
+        assert_eq!(CpuColdBackend::detect(), CpuColdBackend::select(CpuIsaFeatures::detect()));
+    }
+
+    #[test]
+    fn forced_backend_validation_matches_cpu_features() {
+        let f = CpuIsaFeatures::detect();
+        for b in CpuColdBackend::ALL {
+            let res = b.validate(f);
+            assert_eq!(res.is_ok(), b.supports(f), "backend {} validation mismatch", b.name());
+            if let Err(e) = res {
+                assert!(e.contains("requires missing CPU features"), "unexpected error: {e}");
+            }
+        }
+    }
+
+    #[test]
     fn evex256_matches_scalar_reference_and_vex() {
         #[cfg(target_arch = "x86_64")]
         {
-            // Synthetic activations / weights; verifies bit-level equivalence of the
-            // AVX512-VNNI+VL EVEX-256 path against the scalar reference and original VEX AVX-VNNI path.
-            let mut xq = Qwen4QuantInputBatch::default();
-            xq.batch = Q4_MAX_BATCH;
+            // Direct kernel equivalence across Q2/Q3/Q4 masked dots and fused gate+up (NT=1..4)
+            // with non-sequential token masks. SIMD backends are executed only when the real CPU
+            // supports their full target-feature set; otherwise they are reported as skipped.
+            let features = CpuIsaFeatures::detect();
+            let run_vex = CpuColdBackend::Vex256.supports(features);
+            let run_evex = CpuColdBackend::Evex256.supports(features);
+            let mut executed = vec!["scalar"];
+            let mut skipped = Vec::new();
+            if run_vex { executed.push("vex256"); } else { skipped.push("vex256"); }
+            if run_evex { executed.push("evex256"); } else { skipped.push("evex256"); }
+            eprintln!(
+                "[simd-dot-equivalence] executed={:?} skipped={:?} (CPU missing features: {:?} for vex256, {:?} for evex256)",
+                executed, skipped,
+                CpuColdBackend::Vex256.missing_features(features),
+                CpuColdBackend::Evex256.missing_features(features)
+            );
+
             let mut seed: u64 = 0x1234_5678_9abc_def0;
             let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+            let mut x_i8 = [[0i8; Q4_HIDDEN]; Q4_MAX_BATCH];
+            let mut inv_sc = [0.0f32; Q4_MAX_BATCH];
             for t in 0..Q4_MAX_BATCH {
-                let mut sum = 0i32;
+                inv_sc[t] = 0.0123 * (t as f32 + 1.0);
                 for i in 0..Q4_HIDDEN {
-                    let v = (next() >> 24) as i8;
-                    xq.x_p23[t][i] = v;
-                    sum += v as i32;
+                    x_i8[t][i] = (next() >> 24) as i8;
                 }
-                xq.sum_x[t] = sum;
-                xq.inv_sc[t] = 0.0123f32 * (t as f32 + 1.0);
             }
+            let xq = Qwen4QuantInputBatch::from_canonical_i8(&x_i8, &inv_sc);
+
             let mut b2 = vec![0u8; FQE_BASE2_ROW_BYTES];
-            let mut l1 = vec![0u8; FQE_BASE2_ROW_BYTES / 2];
+            let mut l1 = vec![0u8; FQE_LSB1_ROW_BYTES];
+            let mut q4 = vec![0u8; FQE_Q4_ROW_BYTES];
             for i in 0..b2.len() { b2[i] = (next() >> 32) as u8; }
             for i in 0..l1.len() { l1[i] = (next() >> 40) as u8; }
-            let sc = 0.0031f32;
-            let toks_all: &[&[usize]] = &[&[0], &[0, 1], &[0, 1, 2], &[0, 1, 2, 3]];
+            for i in 0..q4.len() { q4[i] = (next() >> 17) as u8; }
+            let g_sc = 0.0031f32;
+            let u_sc = 0.0042f32;
+
+            let check = |label: &str, got: [f32; Q4_MAX_BATCH], exp: [f32; Q4_MAX_BATCH], toks: &[usize]| {
+                for &t in toks {
+                    let tol = 2e-4 * (1.0 + exp[t].abs());
+                    assert!((got[t] - exp[t]).abs() <= tol,
+                        "{label} q3 token={t} got={} exp={}", got[t], exp[t]);
+                }
+            };
+
+            let masks: [&[usize]; 6] = [
+                &[0], &[2], &[1, 3], &[3, 1], &[0, 2, 3], &[3, 0, 2, 1],
+            ];
             for &q3 in &[false, true] {
-                for toks in toks_all {
+                for toks in masks {
                     let r_scalar = if q3 {
-                        dot_p23_scalar_masked::<true>(&b2, Some(&l1), sc, &xq, toks)
+                        dot_p23_scalar_masked::<true>(&b2, Some(&l1), g_sc, &xq, toks)
                     } else {
-                        dot_p23_scalar_masked::<false>(&b2, None, sc, &xq, toks)
+                        dot_p23_scalar_masked::<false>(&b2, None, g_sc, &xq, toks)
                     };
-                    let mut r_vex: Option<[f32; Q4_MAX_BATCH]> = None;
-                    if has_avx_vnni() {
+                    let mut r_vex = None;
+                    if run_vex {
                         let rv = unsafe {
-                            if q3 { dot_p23_vnni_masked::<true>(b2.as_ptr(), l1.as_ptr(), sc, &xq, toks) }
-                            else { dot_p23_vnni_masked::<false>(b2.as_ptr(), std::ptr::null(), sc, &xq, toks) }
+                            if q3 { dot_p23_vnni_masked::<true>(b2.as_ptr(), l1.as_ptr(), g_sc, &xq, toks) }
+                            else { dot_p23_vnni_masked::<false>(b2.as_ptr(), std::ptr::null(), g_sc, &xq, toks) }
                         };
-                        for &t in *toks {
-                            let tol = 2e-4 * (1.0 + r_scalar[t].abs());
-                            assert!((r_scalar[t] - rv[t]).abs() <= tol, "VEX mismatch q3={q3} t={t}: scalar={} vex={}", r_scalar[t], rv[t]);
-                        }
+                        check(if q3 { "Q3 masked vex" } else { "Q2 masked vex" }, rv, r_scalar, toks);
                         r_vex = Some(rv);
                     }
-                    if has_avx512_vnni() {
+                    if run_evex {
                         let r_evex = unsafe {
-                            if q3 { dot_p23_evex_masked::<true>(b2.as_ptr(), l1.as_ptr(), sc, &xq, toks) }
-                            else { dot_p23_evex_masked::<false>(b2.as_ptr(), std::ptr::null(), sc, &xq, toks) }
+                            if q3 { dot_p23_evex_masked::<true>(b2.as_ptr(), l1.as_ptr(), g_sc, &xq, toks) }
+                            else { dot_p23_evex_masked::<false>(b2.as_ptr(), std::ptr::null(), g_sc, &xq, toks) }
                         };
-                        for &t in *toks {
-                            let tol = 2e-4 * (1.0 + r_scalar[t].abs());
-                            assert!((r_scalar[t] - r_evex[t]).abs() <= tol, "EVEX mismatch q3={q3} t={t}: scalar={} evex={}", r_scalar[t], r_evex[t]);
-                            if let Some(rv) = r_vex {
-                                assert!((rv[t] - r_evex[t]).abs() <= 1e-6, "EVEX!=VEX q3={q3} t={t}: vex={} evex={}", rv[t], r_evex[t]);
+                        check(if q3 { "Q3 masked evex" } else { "Q2 masked evex" }, r_evex, r_scalar, toks);
+                        if let Some(rv) = r_vex {
+                            for &t in toks {
+                                assert!((rv[t] - r_evex[t]).abs() <= 1e-6,
+                                    "Q3/2 masked EVEX!=VEX q3={q3} t={t}: vex={} evex={}", rv[t], r_evex[t]);
                             }
                         }
                     }
+                }
+            }
+
+            // Q4 masked dot
+            for toks in masks {
+                let r_scalar = dot_q4_scalar_masked(&q4, g_sc, &xq, toks);
+                let mut r_vex = None;
+                if run_vex {
+                    let rv = unsafe { dot_q4_vnni_masked(q4.as_ptr(), g_sc, &xq, toks) };
+                    check("Q4 masked vex", rv, r_scalar, toks);
+                    r_vex = Some(rv);
+                }
+                if run_evex {
+                    let r_evex = unsafe { dot_q4_evex_masked(q4.as_ptr(), g_sc, &xq, toks) };
+                    check("Q4 masked evex", r_evex, r_scalar, toks);
+                    if let Some(rv) = r_vex {
+                        for &t in toks {
+                            assert!((rv[t] - r_evex[t]).abs() <= 1e-6,
+                                "Q4 masked EVEX!=VEX t={t}: vex={} evex={}", rv[t], r_evex[t]);
+                        }
+                    }
+                }
+            }
+
+            // Fused gate+up (pair) dots, NT=1..4, non-sequential token masks.
+            macro_rules! check_pair_p23 {
+                ($q3:literal, $nt:literal, $toks:expr) => {{
+                    let (sg, su) = (
+                        dot_p23_scalar_masked::<$q3>(&b2, if $q3 { Some(&l1) } else { None }, g_sc, &xq, $toks),
+                        dot_p23_scalar_masked::<$q3>(&b2, if $q3 { Some(&l1) } else { None }, u_sc, &xq, $toks),
+                    );
+                    let mut vg = None;
+                    if run_vex {
+                        let (g, u) = unsafe {
+                            dot_pair_p23_vnni_nt::<$q3, $nt>(
+                                b2.as_ptr(), if $q3 { l1.as_ptr() } else { std::ptr::null() }, g_sc,
+                                b2.as_ptr(), if $q3 { l1.as_ptr() } else { std::ptr::null() }, u_sc,
+                                &xq, $toks,
+                            )
+                        };
+                        check("pair p23 vex gate", g, sg, $toks);
+                        check("pair p23 vex up", u, su, $toks);
+                        vg = Some((g, u));
+                    }
+                    if run_evex {
+                        let (g, u) = unsafe {
+                            dot_pair_p23_evex_nt::<$q3, $nt>(
+                                b2.as_ptr(), if $q3 { l1.as_ptr() } else { std::ptr::null() }, g_sc,
+                                b2.as_ptr(), if $q3 { l1.as_ptr() } else { std::ptr::null() }, u_sc,
+                                &xq, $toks,
+                            )
+                        };
+                        check("pair p23 evex gate", g, sg, $toks);
+                        check("pair p23 evex up", u, su, $toks);
+                        if let Some((vg, vu)) = vg {
+                            for &t in $toks {
+                                assert!((vg[t] - g[t]).abs() <= 1e-6 && (vu[t] - u[t]).abs() <= 1e-6,
+                                    "pair p23 EVEX!=VEX t={t}");
+                            }
+                        }
+                    }
+                }};
+            }
+            macro_rules! check_pair_q4 {
+                ($nt:literal, $toks:expr) => {{
+                    let (sg, su) = (
+                        dot_q4_scalar_masked(&q4, g_sc, &xq, $toks),
+                        dot_q4_scalar_masked(&q4, u_sc, &xq, $toks),
+                    );
+                    let mut vg = None;
+                    if run_vex {
+                        let (g, u) = unsafe {
+                            dot_pair_q4_vnni_nt::<$nt>(q4.as_ptr(), g_sc, q4.as_ptr(), u_sc, &xq, $toks)
+                        };
+                        check("pair q4 vex gate", g, sg, $toks);
+                        check("pair q4 vex up", u, su, $toks);
+                        vg = Some((g, u));
+                    }
+                    if run_evex {
+                        let (g, u) = unsafe {
+                            dot_pair_q4_evex_nt::<$nt>(q4.as_ptr(), g_sc, q4.as_ptr(), u_sc, &xq, $toks)
+                        };
+                        check("pair q4 evex gate", g, sg, $toks);
+                        check("pair q4 evex up", u, su, $toks);
+                        if let Some((vg, vu)) = vg {
+                            for &t in $toks {
+                                assert!((vg[t] - g[t]).abs() <= 1e-6 && (vu[t] - u[t]).abs() <= 1e-6,
+                                    "pair q4 EVEX!=VEX t={t}");
+                            }
+                        }
+                    }
+                }};
+            }
+            let nt_toks: [&[usize]; 4] = [&[3], &[2, 0], &[3, 1, 0], &[2, 0, 3, 1]];
+            for toks in nt_toks {
+                match toks.len() {
+                    1 => {
+                        check_pair_p23!(false, 1, toks);
+                        check_pair_p23!(true, 1, toks);
+                        check_pair_q4!(1, toks);
+                    }
+                    2 => {
+                        check_pair_p23!(false, 2, toks);
+                        check_pair_p23!(true, 2, toks);
+                        check_pair_q4!(2, toks);
+                    }
+                    3 => {
+                        check_pair_p23!(false, 3, toks);
+                        check_pair_p23!(true, 3, toks);
+                        check_pair_q4!(3, toks);
+                    }
+                    _ => {
+                        check_pair_p23!(false, 4, toks);
+                        check_pair_p23!(true, 4, toks);
+                        check_pair_q4!(4, toks);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cold_backend_equivalence_dense_and_sparse_all_nt_masks() {
+        let (b2, l1, q4) = build_synthetic_fqe_expert(0xC0FF_EE01);
+        let pool = CpuSpinPool::new(4);
+        let mut scratch = Qwen4CpuScratch::new();
+        let features = CpuIsaFeatures::detect();
+        let mut executed = vec!["scalar"];
+        let mut skipped = Vec::new();
+        for b in [CpuColdBackend::Vex256, CpuColdBackend::Evex256] {
+            if b.supports(features) { executed.push(b.name()); } else { skipped.push(b.name()); }
+        }
+        eprintln!(
+            "[experts-equivalence] executed={:?} skipped={:?} (missing vex256={:?}, evex256={:?})",
+            executed, skipped,
+            CpuColdBackend::Vex256.missing_features(features),
+            CpuColdBackend::Evex256.missing_features(features)
+        );
+
+        let mut rng = Rng::new(0x1357_9BDF);
+        for batch in 1..=Q4_MAX_BATCH {
+            let mut x_i8 = [[0i8; Q4_HIDDEN]; Q4_MAX_BATCH];
+            let mut inv_sc = [0.0f32; Q4_MAX_BATCH];
+            for t in 0..batch {
+                inv_sc[t] = 0.015 * (t as f32 + 1.0);
+                for i in 0..Q4_HIDDEN {
+                    x_i8[t][i] = ((rng.next_f32() * 254.0).round() as i32 - 127).clamp(-127, 127) as i8;
+                }
+            }
+            let xq = Qwen4QuantInputBatch::from_canonical_i8(&x_i8[..batch], &inv_sc[..batch]);
+            let full = ((1u16 << batch) - 1) as u8;
+            let masks = [
+                (0b1010u8 & full).max(1),
+                (0b0101u8 & full).max(1),
+                (0b1001u8 & full).max(1),
+            ];
+            let list = [
+                (Qwen4ColdExpertView::Q2(&b2), masks[0], [0.15, 0.05, 0.02, 0.01]),
+                (Qwen4ColdExpertView::Q3(&b2, &l1), masks[1], [0.07, 0.21, 0.03, 0.04]),
+                (Qwen4ColdExpertView::Q4(&q4), masks[2], [0.02, 0.03, 0.19, 0.11]),
+            ];
+
+            for keep_k in [Q4_MOE_INTER, Q4_DEFAULT_KEEP_K] {
+                let mut y_scalar = vec![0.125f32; batch * Q4_HIDDEN];
+                run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                    &pool, &mut scratch, &list, &xq, keep_k, 4, None,
+                    CpuColdBackend::Scalar, &mut y_scalar,
+                );
+                for backend in [CpuColdBackend::Vex256, CpuColdBackend::Evex256] {
+                    if !backend.supports(features) {
+                        continue;
+                    }
+                    let mut y_be = vec![0.125f32; batch * Q4_HIDDEN];
+                    run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                        &pool, &mut scratch, &list, &xq, keep_k, 4, None,
+                        backend, &mut y_be,
+                    );
+                    let max_diff = y_be.iter().zip(y_scalar.iter())
+                        .map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    let cos = cosine_sim(&y_be, &y_scalar);
+                    assert!(max_diff < 2e-4,
+                        "backend={} batch={batch} keep_k={keep_k} max_diff={max_diff} vs scalar",
+                        backend.name());
+                    assert!(cos > 0.999999,
+                        "backend={} batch={batch} keep_k={keep_k} cos={cos} vs scalar",
+                        backend.name());
                 }
             }
         }
