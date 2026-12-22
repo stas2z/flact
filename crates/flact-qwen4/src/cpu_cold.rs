@@ -2159,6 +2159,432 @@ unsafe fn axpy_q4_f32_one_nt<const NT: usize>(
     }
 }
 
+/// ZMM (AVX512F+FMA) single-neuron exact-`f32` down-projection for `Q2` / `Q3` (`H = 2048`).
+/// Decodes 32 signed LUT weights per plane with the same AVX2 byte shuffles as the 256-bit
+/// path, then widens 16 signed i8 -> i32 -> f32 and applies `_mm512_fmadd_ps` to 16 outputs
+/// per FMA. The token order is `toks[0]..toks[NT-1]`; inactive token rows are never touched.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+#[inline]
+unsafe fn axpy_p23_f32_one_evex512<const Q3: bool, const NT: usize>(
+    b_ptr: *const u8,
+    l_ptr: *const u8,
+    coeffs: [f32; Q4_MAX_BATCH],
+    toks: &[usize],
+    y_perm: *mut f32,
+) {
+    use std::arch::x86_64::*;
+
+    let t0 = toks[0];
+    let t1 = if NT >= 2 { toks[1] } else { 0 };
+    let t2 = if NT >= 3 { toks[2] } else { 0 };
+    let t3 = if NT >= 4 { toks[3] } else { 0 };
+
+    let c0 = coeffs[t0];
+    let c1 = if NT >= 2 { coeffs[t1] } else { 0.0 };
+    let c2 = if NT >= 3 { coeffs[t2] } else { 0.0 };
+    let c3 = if NT >= 4 { coeffs[t3] } else { 0.0 };
+    if c0 == 0.0 && c1 == 0.0 && c2 == 0.0 && c3 == 0.0 {
+        return;
+    }
+
+    let vc0 = _mm512_set1_ps(c0);
+    let vc1 = _mm512_set1_ps(c1);
+    let vc2 = _mm512_set1_ps(c2);
+    let vc3 = _mm512_set1_ps(c3);
+
+    let y0_ptr = y_perm.add(t0 * Q4_HIDDEN);
+    let y1_ptr = y_perm.add(t1 * Q4_HIDDEN);
+    let y2_ptr = y_perm.add(t2 * Q4_HIDDEN);
+    let y3_ptr = y_perm.add(t3 * Q4_HIDDEN);
+
+    let lut = if Q3 {
+        _mm256_setr_epi8(
+            -18, -11, -6, -2, 2, 6, 11, 18, 0, 0, 0, 0, 0, 0, 0, 0,
+            -18, -11, -6, -2, 2, 6, 11, 18, 0, 0, 0, 0, 0, 0, 0, 0,
+        )
+    } else {
+        _mm256_setr_epi8(
+            -13, -4, 4, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            -13, -4, 4, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        )
+    };
+    let lut_alt = if Q3 {
+        _mm256_setr_epi8(
+            -18, 0, -11, 0, -6, 0, -2, 0, 2, 0, 6, 0, 11, 0, 18, 0,
+            -18, 0, -11, 0, -6, 0, -2, 0, 2, 0, 6, 0, 11, 0, 18, 0,
+        )
+    } else {
+        _mm256_setr_epi8(
+            -13, 0, 0, 0, -4, 0, 0, 0, 4, 0, 0, 0, 13, 0, 0, 0,
+            -13, 0, 0, 0, -4, 0, 0, 0, 4, 0, 0, 0, 13, 0, 0, 0,
+        )
+    };
+    let mask3 = _mm256_set1_epi8(0x03);
+    let mask6 = _mm256_set1_epi8(0x06);
+    let mask1 = _mm256_set1_epi8(0x01);
+    let maskc = _mm256_set1_epi8(0x0C);
+    let mask2 = _mm256_set1_epi8(0x02);
+
+    macro_rules! axpy_plane_zmm {
+        ($w32:expr, $yoff:expr) => {{
+            let lo = _mm256_castsi256_si128($w32);
+            let hi = _mm256_extracti128_si256($w32, 1);
+            let fl = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo));
+            let fh = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi));
+            {
+                let d = y0_ptr.add($yoff);
+                _mm512_storeu_ps(d, _mm512_fmadd_ps(fl, vc0, _mm512_loadu_ps(d)));
+                _mm512_storeu_ps(d.add(16), _mm512_fmadd_ps(fh, vc0, _mm512_loadu_ps(d.add(16))));
+            }
+            if NT >= 2 {
+                let d = y1_ptr.add($yoff);
+                _mm512_storeu_ps(d, _mm512_fmadd_ps(fl, vc1, _mm512_loadu_ps(d)));
+                _mm512_storeu_ps(d.add(16), _mm512_fmadd_ps(fh, vc1, _mm512_loadu_ps(d.add(16))));
+            }
+            if NT >= 3 {
+                let d = y2_ptr.add($yoff);
+                _mm512_storeu_ps(d, _mm512_fmadd_ps(fl, vc2, _mm512_loadu_ps(d)));
+                _mm512_storeu_ps(d.add(16), _mm512_fmadd_ps(fh, vc2, _mm512_loadu_ps(d.add(16))));
+            }
+            if NT >= 4 {
+                let d = y3_ptr.add($yoff);
+                _mm512_storeu_ps(d, _mm512_fmadd_ps(fl, vc3, _mm512_loadu_ps(d)));
+                _mm512_storeu_ps(d.add(16), _mm512_fmadd_ps(fh, vc3, _mm512_loadu_ps(d.add(16))));
+            }
+        }};
+    }
+
+    let mut off = 0usize;
+    while off < FQE_BASE2_ROW_BYTES {
+        let b = _mm256_loadu_si256(b_ptr.add(off) as *const __m256i);
+        let ybase = off * 4;
+        if Q3 {
+            let r = expand_lsb16_to_32(l_ptr.add(off >> 1));
+            let w0 = _mm256_shuffle_epi8(
+                lut,
+                _mm256_or_si256(
+                    _mm256_and_si256(_mm256_add_epi8(b, b), mask6),
+                    _mm256_and_si256(r, mask1),
+                ),
+            );
+            axpy_plane_zmm!(w0, ybase);
+            let w1 = _mm256_shuffle_epi8(
+                lut_alt,
+                _mm256_or_si256(_mm256_and_si256(b, maskc), _mm256_and_si256(r, mask2)),
+            );
+            axpy_plane_zmm!(w1, ybase + 32);
+            let b_hi = _mm256_srli_epi16(b, 4);
+            let r_hi = _mm256_srli_epi16(r, 4);
+            let w2 = _mm256_shuffle_epi8(
+                lut,
+                _mm256_or_si256(
+                    _mm256_and_si256(_mm256_add_epi8(b_hi, b_hi), mask6),
+                    _mm256_and_si256(r_hi, mask1),
+                ),
+            );
+            axpy_plane_zmm!(w2, ybase + 64);
+            let w3 = _mm256_shuffle_epi8(
+                lut_alt,
+                _mm256_or_si256(_mm256_and_si256(b_hi, maskc), _mm256_and_si256(r_hi, mask2)),
+            );
+            axpy_plane_zmm!(w3, ybase + 96);
+        } else {
+            let w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(b, mask3));
+            axpy_plane_zmm!(w0, ybase);
+            let w1 = _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(b, maskc));
+            axpy_plane_zmm!(w1, ybase + 32);
+            let b_hi = _mm256_srli_epi16(b, 4);
+            let w2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(b_hi, mask3));
+            axpy_plane_zmm!(w2, ybase + 64);
+            let w3 = _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(b_hi, maskc));
+            axpy_plane_zmm!(w3, ybase + 96);
+        }
+        off += 32;
+    }
+}
+
+/// ZMM two-neuron fused down-projection for `NT == 1` (`Q2` / `Q3`).
+/// Each 16-output block is loaded once, FMA'd with neuron A then neuron B, and stored once.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+#[inline]
+unsafe fn axpy_p23_f32_two_evex512<const Q3: bool>(
+    b0_ptr: *const u8,
+    l0_ptr: *const u8,
+    c0: f32,
+    b1_ptr: *const u8,
+    l1_ptr: *const u8,
+    c1: f32,
+    y_ptr: *mut f32,
+) {
+    use std::arch::x86_64::*;
+
+    if c0 == 0.0 && c1 == 0.0 {
+        return;
+    }
+    let vc0 = _mm512_set1_ps(c0);
+    let vc1 = _mm512_set1_ps(c1);
+
+    let lut = if Q3 {
+        _mm256_setr_epi8(
+            -18, -11, -6, -2, 2, 6, 11, 18, 0, 0, 0, 0, 0, 0, 0, 0,
+            -18, -11, -6, -2, 2, 6, 11, 18, 0, 0, 0, 0, 0, 0, 0, 0,
+        )
+    } else {
+        _mm256_setr_epi8(
+            -13, -4, 4, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            -13, -4, 4, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        )
+    };
+    let lut_alt = if Q3 {
+        _mm256_setr_epi8(
+            -18, 0, -11, 0, -6, 0, -2, 0, 2, 0, 6, 0, 11, 0, 18, 0,
+            -18, 0, -11, 0, -6, 0, -2, 0, 2, 0, 6, 0, 11, 0, 18, 0,
+        )
+    } else {
+        _mm256_setr_epi8(
+            -13, 0, 0, 0, -4, 0, 0, 0, 4, 0, 0, 0, 13, 0, 0, 0,
+            -13, 0, 0, 0, -4, 0, 0, 0, 4, 0, 0, 0, 13, 0, 0, 0,
+        )
+    };
+    let mask3 = _mm256_set1_epi8(0x03);
+    let mask6 = _mm256_set1_epi8(0x06);
+    let mask1 = _mm256_set1_epi8(0x01);
+    let maskc = _mm256_set1_epi8(0x0C);
+    let mask2 = _mm256_set1_epi8(0x02);
+
+    macro_rules! axpy2_plane_zmm {
+        ($wa:expr, $wb:expr, $yoff:expr) => {{
+            let d = y_ptr.add($yoff);
+            let loa = _mm256_castsi256_si128($wa);
+            let lob = _mm256_castsi256_si128($wb);
+            let mut yl = _mm512_loadu_ps(d);
+            yl = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(loa)), vc0, yl);
+            yl = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lob)), vc1, yl);
+            _mm512_storeu_ps(d, yl);
+
+            let hia = _mm256_extracti128_si256($wa, 1);
+            let hib = _mm256_extracti128_si256($wb, 1);
+            let mut yh = _mm512_loadu_ps(d.add(16));
+            yh = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hia)), vc0, yh);
+            yh = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hib)), vc1, yh);
+            _mm512_storeu_ps(d.add(16), yh);
+        }};
+    }
+
+    let mut off = 0usize;
+    while off < FQE_BASE2_ROW_BYTES {
+        let ba = _mm256_loadu_si256(b0_ptr.add(off) as *const __m256i);
+        let bb = _mm256_loadu_si256(b1_ptr.add(off) as *const __m256i);
+        let ybase = off * 4;
+        if Q3 {
+            let ra = expand_lsb16_to_32(l0_ptr.add(off >> 1));
+            let rb = expand_lsb16_to_32(l1_ptr.add(off >> 1));
+            let wa0 = _mm256_shuffle_epi8(
+                lut,
+                _mm256_or_si256(
+                    _mm256_and_si256(_mm256_add_epi8(ba, ba), mask6),
+                    _mm256_and_si256(ra, mask1),
+                ),
+            );
+            let wb0 = _mm256_shuffle_epi8(
+                lut,
+                _mm256_or_si256(
+                    _mm256_and_si256(_mm256_add_epi8(bb, bb), mask6),
+                    _mm256_and_si256(rb, mask1),
+                ),
+            );
+            axpy2_plane_zmm!(wa0, wb0, ybase);
+
+            let wa1 = _mm256_shuffle_epi8(
+                lut_alt,
+                _mm256_or_si256(_mm256_and_si256(ba, maskc), _mm256_and_si256(ra, mask2)),
+            );
+            let wb1 = _mm256_shuffle_epi8(
+                lut_alt,
+                _mm256_or_si256(_mm256_and_si256(bb, maskc), _mm256_and_si256(rb, mask2)),
+            );
+            axpy2_plane_zmm!(wa1, wb1, ybase + 32);
+
+            let ba_hi = _mm256_srli_epi16(ba, 4);
+            let ra_hi = _mm256_srli_epi16(ra, 4);
+            let bb_hi = _mm256_srli_epi16(bb, 4);
+            let rb_hi = _mm256_srli_epi16(rb, 4);
+
+            let wa2 = _mm256_shuffle_epi8(
+                lut,
+                _mm256_or_si256(
+                    _mm256_and_si256(_mm256_add_epi8(ba_hi, ba_hi), mask6),
+                    _mm256_and_si256(ra_hi, mask1),
+                ),
+            );
+            let wb2 = _mm256_shuffle_epi8(
+                lut,
+                _mm256_or_si256(
+                    _mm256_and_si256(_mm256_add_epi8(bb_hi, bb_hi), mask6),
+                    _mm256_and_si256(rb_hi, mask1),
+                ),
+            );
+            axpy2_plane_zmm!(wa2, wb2, ybase + 64);
+
+            let wa3 = _mm256_shuffle_epi8(
+                lut_alt,
+                _mm256_or_si256(
+                    _mm256_and_si256(ba_hi, maskc),
+                    _mm256_and_si256(ra_hi, mask2),
+                ),
+            );
+            let wb3 = _mm256_shuffle_epi8(
+                lut_alt,
+                _mm256_or_si256(
+                    _mm256_and_si256(bb_hi, maskc),
+                    _mm256_and_si256(rb_hi, mask2),
+                ),
+            );
+            axpy2_plane_zmm!(wa3, wb3, ybase + 96);
+        } else {
+            let wa0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(ba, mask3));
+            let wb0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(bb, mask3));
+            axpy2_plane_zmm!(wa0, wb0, ybase);
+
+            let wa1 = _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(ba, maskc));
+            let wb1 = _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(bb, maskc));
+            axpy2_plane_zmm!(wa1, wb1, ybase + 32);
+
+            let ba_hi = _mm256_srli_epi16(ba, 4);
+            let bb_hi = _mm256_srli_epi16(bb, 4);
+            let wa2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(ba_hi, mask3));
+            let wb2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(bb_hi, mask3));
+            axpy2_plane_zmm!(wa2, wb2, ybase + 64);
+
+            let wa3 = _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(ba_hi, maskc));
+            let wb3 = _mm256_shuffle_epi8(lut_alt, _mm256_and_si256(bb_hi, maskc));
+            axpy2_plane_zmm!(wa3, wb3, ybase + 96);
+        }
+        off += 32;
+    }
+}
+
+/// ZMM single-neuron exact-`f32` down-projection for `Q4` (`H = 2048`, 32 iterations).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+#[inline]
+unsafe fn axpy_q4_f32_one_evex512<const NT: usize>(
+    p: *const u8,
+    coeffs: [f32; Q4_MAX_BATCH],
+    toks: &[usize],
+    y_perm: *mut f32,
+) {
+    use std::arch::x86_64::*;
+
+    let t0 = toks[0];
+    let t1 = if NT >= 2 { toks[1] } else { 0 };
+    let t2 = if NT >= 3 { toks[2] } else { 0 };
+    let t3 = if NT >= 4 { toks[3] } else { 0 };
+
+    let c0 = coeffs[t0];
+    let c1 = if NT >= 2 { coeffs[t1] } else { 0.0 };
+    let c2 = if NT >= 3 { coeffs[t2] } else { 0.0 };
+    let c3 = if NT >= 4 { coeffs[t3] } else { 0.0 };
+    if c0 == 0.0 && c1 == 0.0 && c2 == 0.0 && c3 == 0.0 {
+        return;
+    }
+
+    let vc0 = _mm512_set1_ps(c0);
+    let vc1 = _mm512_set1_ps(c1);
+    let vc2 = _mm512_set1_ps(c2);
+    let vc3 = _mm512_set1_ps(c3);
+
+    let y0_ptr = y_perm.add(t0 * Q4_HIDDEN);
+    let y1_ptr = y_perm.add(t1 * Q4_HIDDEN);
+    let y2_ptr = y_perm.add(t2 * Q4_HIDDEN);
+    let y3_ptr = y_perm.add(t3 * Q4_HIDDEN);
+
+    let lut16 = _mm256_setr_epi8(
+        -27, -21, -17, -14, -11, -8, -5, -2, 2, 5, 8, 11, 14, 17, 21, 27,
+        -27, -21, -17, -14, -11, -8, -5, -2, 2, 5, 8, 11, 14, 17, 21, 27,
+    );
+    let maskf = _mm256_set1_epi8(0x0F);
+
+    macro_rules! axpy_plane_q4_zmm {
+        ($w32:expr, $yoff:expr) => {{
+            let lo = _mm256_castsi256_si128($w32);
+            let hi = _mm256_extracti128_si256($w32, 1);
+            let fl = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo));
+            let fh = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi));
+            {
+                let d = y0_ptr.add($yoff);
+                _mm512_storeu_ps(d, _mm512_fmadd_ps(fl, vc0, _mm512_loadu_ps(d)));
+                _mm512_storeu_ps(d.add(16), _mm512_fmadd_ps(fh, vc0, _mm512_loadu_ps(d.add(16))));
+            }
+            if NT >= 2 {
+                let d = y1_ptr.add($yoff);
+                _mm512_storeu_ps(d, _mm512_fmadd_ps(fl, vc1, _mm512_loadu_ps(d)));
+                _mm512_storeu_ps(d.add(16), _mm512_fmadd_ps(fh, vc1, _mm512_loadu_ps(d.add(16))));
+            }
+            if NT >= 3 {
+                let d = y2_ptr.add($yoff);
+                _mm512_storeu_ps(d, _mm512_fmadd_ps(fl, vc2, _mm512_loadu_ps(d)));
+                _mm512_storeu_ps(d.add(16), _mm512_fmadd_ps(fh, vc2, _mm512_loadu_ps(d.add(16))));
+            }
+            if NT >= 4 {
+                let d = y3_ptr.add($yoff);
+                _mm512_storeu_ps(d, _mm512_fmadd_ps(fl, vc3, _mm512_loadu_ps(d)));
+                _mm512_storeu_ps(d.add(16), _mm512_fmadd_ps(fh, vc3, _mm512_loadu_ps(d.add(16))));
+            }
+        }};
+    }
+
+    let mut off = 0usize;
+    while off < FQE_Q4_ROW_BYTES {
+        let raw = _mm256_loadu_si256(p.add(off) as *const __m256i);
+        let w0 = _mm256_shuffle_epi8(lut16, _mm256_and_si256(raw, maskf));
+        let w1 = _mm256_shuffle_epi8(lut16, _mm256_and_si256(_mm256_srli_epi16(raw, 4), maskf));
+        let ybase = off * 2;
+        axpy_plane_q4_zmm!(w0, ybase);
+        axpy_plane_q4_zmm!(w1, ybase + 32);
+        off += 32;
+    }
+}
+
+/// Mask-length dispatcher for the ZMM `Q2`/`Q3` single-neuron down kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+#[inline]
+unsafe fn axpy_p23_f32_one_evex512_masked<const Q3: bool>(
+    b_ptr: *const u8,
+    l_ptr: *const u8,
+    coeffs: [f32; Q4_MAX_BATCH],
+    toks: &[usize],
+    y_perm: *mut f32,
+) {
+    match toks.len() {
+        1 => axpy_p23_f32_one_evex512::<Q3, 1>(b_ptr, l_ptr, coeffs, toks, y_perm),
+        2 => axpy_p23_f32_one_evex512::<Q3, 2>(b_ptr, l_ptr, coeffs, toks, y_perm),
+        3 => axpy_p23_f32_one_evex512::<Q3, 3>(b_ptr, l_ptr, coeffs, toks, y_perm),
+        _ => axpy_p23_f32_one_evex512::<Q3, 4>(b_ptr, l_ptr, coeffs, toks, y_perm),
+    }
+}
+
+/// Mask-length dispatcher for the ZMM `Q4` single-neuron down kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+#[inline]
+unsafe fn axpy_q4_f32_one_evex512_masked(
+    p: *const u8,
+    coeffs: [f32; Q4_MAX_BATCH],
+    toks: &[usize],
+    y_perm: *mut f32,
+) {
+    match toks.len() {
+        1 => axpy_q4_f32_one_evex512::<1>(p, coeffs, toks, y_perm),
+        2 => axpy_q4_f32_one_evex512::<2>(p, coeffs, toks, y_perm),
+        3 => axpy_q4_f32_one_evex512::<3>(p, coeffs, toks, y_perm),
+        _ => axpy_q4_f32_one_evex512::<4>(p, coeffs, toks, y_perm),
+    }
+}
+
 macro_rules! define_dense_chunk_simd {
     (
         $(#[$attrs:meta])*
@@ -2514,7 +2940,7 @@ define_dense_chunk_simd!(
     #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
     fn run_dense_chunk_evex512_nt,
     dot_pair_p23_evex512_nt, dot_pair_q4_evex512_nt,
-    axpy_p23_f32_two_nt1, axpy_p23_f32_one_nt, axpy_q4_f32_one_nt
+    axpy_p23_f32_two_evex512, axpy_p23_f32_one_evex512, axpy_q4_f32_one_evex512
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -2956,7 +3382,11 @@ fn stage2_range_scalar(
 }
 
 macro_rules! define_stage2_range_simd {
-    ($(#[$attrs:meta])* fn $name:ident, $p23_masked:ident, $q4_masked:ident) => {
+    (
+        $(#[$attrs:meta])*
+        fn $name:ident, $p23_masked:ident, $q4_masked:ident,
+        $axpy_p23_two:ident, $axpy_p23_one_masked:ident, $axpy_q4_one_masked:ident
+    ) => {
         $(#[$attrs])*
         unsafe fn $name(
             i0: usize,
@@ -3009,7 +3439,7 @@ macro_rules! define_stage2_range_simd {
                             let gs1 = *g_base.add((ei * batch + t0) * Q4_MOE_INTER + j2);
                             let c1 = gs1 * uv1[t0] * view.dn_scale_at(j2) * w0;
 
-                            axpy_p23_f32_two_nt1::<true>(
+                            $axpy_p23_two::<true>(
                                 db0.as_ptr(), dl0.as_ptr(), c0,
                                 db1.as_ptr(), dl1.as_ptr(), c1,
                                 local_p23.add(t0 * Q4_HIDDEN),
@@ -3032,7 +3462,7 @@ macro_rules! define_stage2_range_simd {
                             let gs1 = *g_base.add((ei * batch + t0) * Q4_MOE_INTER + j2);
                             let c1 = gs1 * uv1[t0] * view.dn_scale_at(j2) * w0;
 
-                            axpy_p23_f32_two_nt1::<false>(
+                            $axpy_p23_two::<false>(
                                 db0.as_ptr(), std::ptr::null(), c0,
                                 db1.as_ptr(), std::ptr::null(), c1,
                                 local_p23.add(t0 * Q4_HIDDEN),
@@ -3054,7 +3484,7 @@ macro_rules! define_stage2_range_simd {
                             let gs = *g_base.add((ei * batch + t) * Q4_MOE_INTER + j);
                             coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
                         }
-                        axpy_p23_f32_one_masked::<false>(
+                        $axpy_p23_one_masked::<false>(
                             db.as_ptr(), std::ptr::null(), coeffs, toks, local_p23,
                         );
                     }
@@ -3068,7 +3498,7 @@ macro_rules! define_stage2_range_simd {
                             let gs = *g_base.add((ei * batch + t) * Q4_MOE_INTER + j);
                             coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
                         }
-                        axpy_p23_f32_one_masked::<true>(
+                        $axpy_p23_one_masked::<true>(
                             db.as_ptr(), dl.as_ptr(), coeffs, toks, local_p23,
                         );
                     }
@@ -3079,7 +3509,7 @@ macro_rules! define_stage2_range_simd {
                             let gs = *g_base.add((ei * batch + t) * Q4_MOE_INTER + j);
                             coeffs[t] = gs * uvals[t] * dn_sc * weights[t];
                         }
-                        axpy_q4_f32_one_masked(dq.as_ptr(), coeffs, toks, local_q4);
+                        $axpy_q4_one_masked(dq.as_ptr(), coeffs, toks, local_q4);
                     }
                 }
                 idx += 1;
@@ -3091,19 +3521,22 @@ macro_rules! define_stage2_range_simd {
 #[cfg(target_arch = "x86_64")]
 define_stage2_range_simd!(
     #[target_feature(enable = "avx2,fma,avxvnni")]
-    fn stage2_range_vex, dot_p23_vnni_masked, dot_q4_vnni_masked
+    fn stage2_range_vex, dot_p23_vnni_masked, dot_q4_vnni_masked,
+    axpy_p23_f32_two_nt1, axpy_p23_f32_one_masked, axpy_q4_f32_one_masked
 );
 
 #[cfg(target_arch = "x86_64")]
 define_stage2_range_simd!(
     #[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
-    fn stage2_range_evex, dot_p23_evex_masked, dot_q4_evex_masked
+    fn stage2_range_evex, dot_p23_evex_masked, dot_q4_evex_masked,
+    axpy_p23_f32_two_nt1, axpy_p23_f32_one_masked, axpy_q4_f32_one_masked
 );
 
 #[cfg(target_arch = "x86_64")]
 define_stage2_range_simd!(
     #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
-    fn stage2_range_evex512, dot_p23_evex512_masked, dot_q4_evex512_masked
+    fn stage2_range_evex512, dot_p23_evex512_masked, dot_q4_evex512_masked,
+    axpy_p23_f32_two_evex512, axpy_p23_f32_one_evex512_masked, axpy_q4_f32_one_evex512_masked
 );
 
 // Public Cold-RAM MoE Execution Entry Points
@@ -6632,6 +7065,205 @@ mod tests {
         assert_eq!(flact_core::q23::PROG_BASE2_U8_BIAS, 13);
         assert_eq!(flact_core::q23::LLOYD_Q3_U8_BIAS, 18);
         assert_eq!(flact_core::q4::LLOYD_Q4_U8_BIAS, 27);
+    }
+
+    #[test]
+    fn evex512_down_kernels_match_scalar_fma_reference() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let required_evex512 = std::env::var("FLACT_TEST_REQUIRE_BACKEND")
+                .map(|s| s.trim().eq_ignore_ascii_case("evex512"))
+                .unwrap_or(false);
+            if !zmm512_available_for_test() {
+                if required_evex512 {
+                    panic!("required backend evex512 unavailable for down test (need avx512f+bw+vnni+avx2+fma)");
+                }
+                eprintln!("[evex512-down] executed=[] skipped=[\"evex512\"] (missing AVX512F/BW/VNNI)");
+                return;
+            }
+            eprintln!("[evex512-down] executed=[\"evex512\"] skipped=[]");
+
+            fn p23_slot_weights(b2: &[u8], l1: Option<&[u8]>) -> Vec<f32> {
+                let mut canon = [0.0f32; Q4_HIDDEN];
+                match l1 {
+                    Some(l) => decode_row_q3_ref(b2, l, 1.0, &mut canon),
+                    None => decode_row_q2_ref(b2, 1.0, &mut canon),
+                }
+                let mut slot = vec![0.0f32; Q4_HIDDEN];
+                for pos in 0..Q4_HIDDEN {
+                    slot[pos] = canon[P23_SLOT_TO_CANON[pos] as usize];
+                }
+                slot
+            }
+            fn q4_slot_weights(q4: &[u8]) -> Vec<f32> {
+                let mut canon = [0.0f32; Q4_HIDDEN];
+                decode_row_q4_ref(q4, 1.0, &mut canon);
+                let mut slot = vec![0.0f32; Q4_HIDDEN];
+                for pos in 0..Q4_HIDDEN {
+                    slot[pos] = canon[Q4_SLOT_TO_CANON[pos] as usize];
+                }
+                slot
+            }
+            fn next_u64(seed: &mut u64) -> u64 {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 7;
+                *seed ^= *seed << 17;
+                *seed
+            }
+            fn make_row(seed: &mut u64, len: usize, pattern: u32) -> Vec<u8> {
+                let mut v = vec![0u8; len];
+                for (i, b) in v.iter_mut().enumerate() {
+                    *b = match pattern {
+                        0 => (next_u64(seed) >> 32) as u8,
+                        1 => [0x00u8, 0xFF, 0xAA, 0x55][i & 3],
+                        2 => (i * 37 + 11) as u8,
+                        _ => 0xFF,
+                    };
+                }
+                v
+            }
+            let padding = 17usize;
+            let guard_val = -1234.5f32;
+            fn make_y(seed: &mut u64, padding: usize, guard_val: f32) -> Vec<f32> {
+                let mut y = vec![guard_val; padding + Q4_MAX_BATCH * Q4_HIDDEN + padding];
+                for i in 0..Q4_MAX_BATCH * Q4_HIDDEN {
+                    let r = (next_u64(seed) >> 40) as i32 - 8_000_000;
+                    y[padding + i] = (r as f32) * 0.000_137_f32;
+                }
+                y
+            }
+            let assert_bits = |got: &[f32], exp: &[f32], label: &str| {
+                assert_eq!(got.len(), exp.len(), "{label} length");
+                for (i, (&a, &b)) in got.iter().zip(exp.iter()).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(),
+                        "{label} index={i} got={a} ({:08x}) exp={b} ({:08x})",
+                        a.to_bits(), b.to_bits());
+                }
+            };
+
+            let mut seed = 0xD0F7_5120_DEAD_BEEFu64;
+            let nt_toks: [&[usize]; 4] = [&[3], &[3, 1], &[2, 0, 3], &[2, 0, 3, 1]];
+            let coeff_sets: [[f32; Q4_MAX_BATCH]; 5] = [
+                [0.31415927, -0.27182818, 0.0, 0.14142136],
+                [0.0, 0.0, 0.0, 0.0],
+                [0.0, 0.37, 0.0, -0.23],
+                [0.0, 0.0, 0.41, 0.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ];
+
+            // Single-neuron Q2 / Q3 down: unaligned y pointer, guards, inactive rows,
+            // nonzero initial sums, mixed/zero coefficients and extreme byte codes.
+            for &q3 in &[false, true] {
+                for pattern in 0..3u32 {
+                    let b2 = make_row(&mut seed, FQE_BASE2_ROW_BYTES, pattern);
+                    let l1 = make_row(&mut seed, FQE_LSB1_ROW_BYTES, pattern ^ 1);
+                    let w = p23_slot_weights(&b2, if q3 { Some(&l1) } else { None });
+                    for toks in nt_toks {
+                        for coeffs in coeff_sets {
+                            let y0 = make_y(&mut seed, padding, guard_val);
+                            let mut expected = y0.clone();
+                            for &t in toks {
+                                let c = coeffs[t];
+                                if c == 0.0 { continue; }
+                                for pos in 0..Q4_HIDDEN {
+                                    let idx = padding + t * Q4_HIDDEN + pos;
+                                    expected[idx] = w[pos].mul_add(c, expected[idx]);
+                                }
+                            }
+                            let mut y = y0.clone();
+                            let yptr = unsafe { y.as_mut_ptr().add(padding) };
+                            unsafe {
+                                if q3 {
+                                    axpy_p23_f32_one_evex512_masked::<true>(
+                                        b2.as_ptr(), l1.as_ptr(), coeffs, toks, yptr);
+                                } else {
+                                    axpy_p23_f32_one_evex512_masked::<false>(
+                                        b2.as_ptr(), std::ptr::null(), coeffs, toks, yptr);
+                                }
+                            }
+                            assert_bits(&y, &expected,
+                                &format!("p23 one q3={q3} pattern={pattern} toks={toks:?}"));
+                        }
+                    }
+                }
+            }
+
+            // Two-neuron fused NT=1 down, including (0,c), (c,0), (0,0) and mixed signs.
+            let pair_coeffs: [(f32, f32); 6] = [
+                (0.31415927, -0.27182818),
+                (0.0, -0.23),
+                (0.19, 0.0),
+                (0.0, 0.0),
+                (-0.37, 0.41),
+                (0.23, 0.23),
+            ];
+            for &q3 in &[false, true] {
+                for pattern in 0..3u32 {
+                    let ba = make_row(&mut seed, FQE_BASE2_ROW_BYTES, pattern);
+                    let la = make_row(&mut seed, FQE_LSB1_ROW_BYTES, pattern);
+                    let bb = make_row(&mut seed, FQE_BASE2_ROW_BYTES, pattern ^ 2);
+                    let lb = make_row(&mut seed, FQE_LSB1_ROW_BYTES, pattern ^ 2);
+                    let wa = p23_slot_weights(&ba, if q3 { Some(&la) } else { None });
+                    let wb = p23_slot_weights(&bb, if q3 { Some(&lb) } else { None });
+                    for (c0, c1) in pair_coeffs {
+                        let y0 = make_y(&mut seed, padding, guard_val);
+                        let mut expected = y0.clone();
+                        for pos in 0..Q4_HIDDEN {
+                            let idx = padding + pos;
+                            if c0 != 0.0 {
+                                expected[idx] = wa[pos].mul_add(c0, expected[idx]);
+                            }
+                            if c1 != 0.0 {
+                                expected[idx] = wb[pos].mul_add(c1, expected[idx]);
+                            }
+                        }
+                        let mut y = y0.clone();
+                        let yptr = unsafe { y.as_mut_ptr().add(padding) };
+                        unsafe {
+                            if q3 {
+                                axpy_p23_f32_two_evex512::<true>(
+                                    ba.as_ptr(), la.as_ptr(), c0,
+                                    bb.as_ptr(), lb.as_ptr(), c1, yptr);
+                            } else {
+                                axpy_p23_f32_two_evex512::<false>(
+                                    ba.as_ptr(), std::ptr::null(), c0,
+                                    bb.as_ptr(), std::ptr::null(), c1, yptr);
+                            }
+                        }
+                        assert_bits(&y, &expected,
+                            &format!("p23 pair q3={q3} pattern={pattern} c0={c0} c1={c1}"));
+                    }
+                }
+            }
+
+            // Q4 single-neuron down, same matrix.
+            for pattern in 0..3u32 {
+                let q4 = make_row(&mut seed, FQE_Q4_ROW_BYTES, pattern);
+                let w = q4_slot_weights(&q4);
+                for toks in nt_toks {
+                    for coeffs in coeff_sets {
+                        let y0 = make_y(&mut seed, padding, guard_val);
+                        let mut expected = y0.clone();
+                        for &t in toks {
+                            let c = coeffs[t];
+                            if c == 0.0 { continue; }
+                            for pos in 0..Q4_HIDDEN {
+                                let idx = padding + t * Q4_HIDDEN + pos;
+                                expected[idx] = w[pos].mul_add(c, expected[idx]);
+                            }
+                        }
+                        let mut y = y0.clone();
+                        let yptr = unsafe { y.as_mut_ptr().add(padding) };
+                        unsafe {
+                            axpy_q4_f32_one_evex512_masked(
+                                q4.as_ptr(), coeffs, toks, yptr);
+                        }
+                        assert_bits(&y, &expected,
+                            &format!("q4 one pattern={pattern} toks={toks:?}"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
