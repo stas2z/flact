@@ -83,6 +83,7 @@ pub struct CpuIsaFeatures {
     pub fma: bool,
     pub avx_vnni: bool,
     pub avx512f: bool,
+    pub avx512bw: bool,
     pub avx512vl: bool,
     pub avx512_vnni: bool,
 }
@@ -102,6 +103,7 @@ impl CpuIsaFeatures {
                 fma: std::arch::is_x86_feature_detected!("fma"),
                 avx_vnni: std::arch::is_x86_feature_detected!("avxvnni"),
                 avx512f: std::arch::is_x86_feature_detected!("avx512f"),
+                avx512bw: std::arch::is_x86_feature_detected!("avx512bw"),
                 avx512vl: std::arch::is_x86_feature_detected!("avx512vl"),
                 avx512_vnni: std::arch::is_x86_feature_detected!("avx512vnni"),
             }
@@ -122,18 +124,22 @@ pub enum CpuColdBackend {
     Vex256,
     /// 256-bit EVEX AVX512-VNNI+VL (`vpdpbusd`, AVX2+FMA+AVX512F+AVX512VL+AVX512-VNNI).
     Evex256,
+    /// 512-bit EVEX AVX512-VNNI (`vpdpbusd zmm`, AVX2+FMA+AVX512F+AVX512BW+AVX512-VNNI; no VL required).
+    /// Explicit opt-in only; auto policy never selects it.
+    Evex512,
 }
 
 impl CpuColdBackend {
     /// Environment variable for forced backend selection (`scalar`, `vex256`, `evex256`, or `auto`).
     pub const ENV_VAR: &'static str = "FLACT_CPU_BACKEND";
-    pub const ALL: [CpuColdBackend; 3] = [Self::Scalar, Self::Vex256, Self::Evex256];
+    pub const ALL: [CpuColdBackend; 4] = [Self::Scalar, Self::Vex256, Self::Evex256, Self::Evex512];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Scalar => "scalar",
             Self::Vex256 => "vex256",
             Self::Evex256 => "evex256",
+            Self::Evex512 => "evex512",
         }
     }
 
@@ -142,6 +148,7 @@ impl CpuColdBackend {
             "scalar" | "scalar-fallback" => Some(Self::Scalar),
             "vex256" | "vex" | "avx-vnni" | "avxvnni" => Some(Self::Vex256),
             "evex256" | "evex" | "avx512-vnni" | "avx512vnni" => Some(Self::Evex256),
+            "evex512" | "evex-512" => Some(Self::Evex512),
             _ => None,
         }
     }
@@ -161,6 +168,13 @@ impl CpuColdBackend {
                 if !features.fma { missing.push("fma"); }
                 if !features.avx512f { missing.push("avx512f"); }
                 if !features.avx512vl { missing.push("avx512vl"); }
+                if !features.avx512_vnni { missing.push("avx512vnni"); }
+            }
+            Self::Evex512 => {
+                if !features.avx2 { missing.push("avx2"); }
+                if !features.fma { missing.push("fma"); }
+                if !features.avx512f { missing.push("avx512f"); }
+                if !features.avx512bw { missing.push("avx512bw"); }
                 if !features.avx512_vnni { missing.push("avx512vnni"); }
             }
         }
@@ -204,9 +218,9 @@ impl CpuColdBackend {
 
 /// Resolve the backend for a top-level call.
 ///
-/// `FLACT_CPU_BACKEND=scalar|vex256|evex256` forces a backend (validated against the real CPU;
+/// `FLACT_CPU_BACKEND=scalar|vex256|evex256|evex512` forces a backend (validated against the real CPU;
 /// unsupported forced backends panic with the missing feature list). `auto`/unset selects
-/// Evex256 > Vex256 > Scalar automatically.
+/// Evex256 > Vex256 > Scalar automatically; Evex512 is explicit opt-in only.
 pub fn resolve_cpu_cold_backend() -> CpuColdBackend {
     let features = CpuIsaFeatures::detect();
     match std::env::var(CpuColdBackend::ENV_VAR) {
@@ -217,7 +231,7 @@ pub fn resolve_cpu_cold_backend() -> CpuColdBackend {
             } else {
                 let backend = CpuColdBackend::from_name(trimmed).unwrap_or_else(|| {
                     panic!(
-                        "invalid {}={:?} (expected scalar|vex256|evex256|auto)",
+                        "invalid {}={:?} (expected scalar|vex256|evex256|evex512|auto)",
                         CpuColdBackend::ENV_VAR, trimmed
                     )
                 });
@@ -2494,6 +2508,15 @@ define_dense_chunk_simd!(
     axpy_p23_f32_two_nt1, axpy_p23_f32_one_nt, axpy_q4_f32_one_nt
 );
 
+// EVEX-512 backend: ZMM gate/up dot with shared AVX2/FMA down in Milestone I.
+define_dense_chunk_simd!(
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+    fn run_dense_chunk_evex512_nt,
+    dot_pair_p23_evex512_nt, dot_pair_q4_evex512_nt,
+    axpy_p23_f32_two_nt1, axpy_p23_f32_one_nt, axpy_q4_f32_one_nt
+);
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
@@ -2865,6 +2888,12 @@ define_stage1_range_simd!(
     fn stage1_range_evex, dot_p23_evex_masked, dot_q4_evex_masked
 );
 
+#[cfg(target_arch = "x86_64")]
+define_stage1_range_simd!(
+    #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+    fn stage1_range_evex512, dot_p23_evex512_masked, dot_q4_evex512_masked
+);
+
 fn stage2_range_scalar(
     i0: usize,
     i1: usize,
@@ -3069,6 +3098,12 @@ define_stage2_range_simd!(
 define_stage2_range_simd!(
     #[target_feature(enable = "avx2,fma,avx512f,avx512vl,avx512vnni")]
     fn stage2_range_evex, dot_p23_evex_masked, dot_q4_evex_masked
+);
+
+#[cfg(target_arch = "x86_64")]
+define_stage2_range_simd!(
+    #[target_feature(enable = "avx2,fma,avx512f,avx512bw,avx512vnni")]
+    fn stage2_range_evex512, dot_p23_evex512_masked, dot_q4_evex512_masked
 );
 
 // Public Cold-RAM MoE Execution Entry Points
@@ -3328,6 +3363,30 @@ fn run_qwen4_cold_experts_masked_add_impl(
                     }
                 },
                 #[cfg(target_arch = "x86_64")]
+                CpuColdBackend::Evex512 => unsafe {
+                    loop {
+                        let (view, weights, toks, j0, j1) = dense_chunk_fetch!();
+                        match toks.len() {
+                            1 => run_dense_chunk_evex512_nt::<1>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                            ),
+                            2 => run_dense_chunk_evex512_nt::<2>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                            ),
+                            3 => run_dense_chunk_evex512_nt::<3>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                            ),
+                            _ => run_dense_chunk_evex512_nt::<4>(
+                                view, weights, xq, toks, j0, j1, swiglu_limit,
+                                local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                            ),
+                        }
+                    }
+                },
+                #[cfg(target_arch = "x86_64")]
                 CpuColdBackend::Vex256 => unsafe {
                     loop {
                         let (view, weights, toks, j0, j1) = dense_chunk_fetch!();
@@ -3352,7 +3411,7 @@ fn run_qwen4_cold_experts_masked_add_impl(
                     }
                 },
                 #[cfg(not(target_arch = "x86_64"))]
-                CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => {
+                CpuColdBackend::Vex256 | CpuColdBackend::Evex256 | CpuColdBackend::Evex512 => {
                     unreachable!("SIMD backend selected on non-x86_64")
                 }
                 CpuColdBackend::Scalar => {
@@ -3439,8 +3498,15 @@ fn run_qwen4_cold_experts_masked_add_impl(
                             xq, g_base as *mut f32, s_base as *mut (f32, u16), swiglu_limit, batch,
                         );
                     },
+                    #[cfg(target_arch = "x86_64")]
+                    CpuColdBackend::Evex512 => unsafe {
+                        stage1_range_evex512(
+                            r0, r1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                            xq, g_base as *mut f32, s_base as *mut (f32, u16), swiglu_limit, batch,
+                        );
+                    },
                     #[cfg(not(target_arch = "x86_64"))]
-                    CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => {
+                    CpuColdBackend::Vex256 | CpuColdBackend::Evex256 | CpuColdBackend::Evex512 => {
                         unreachable!("SIMD backend selected on non-x86_64")
                     }
                     CpuColdBackend::Scalar => {
@@ -3479,8 +3545,20 @@ fn run_qwen4_cold_experts_masked_add_impl(
                             );
                         }
                     },
+                    #[cfg(target_arch = "x86_64")]
+                    CpuColdBackend::Evex512 => unsafe {
+                        loop {
+                            let r0 = next_r.fetch_add(16, Ordering::Relaxed);
+                            if r0 >= total_rows { break; }
+                            let r1 = (r0 + 16).min(total_rows);
+                            stage1_range_evex512(
+                                r0, r1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                                xq, g_base as *mut f32, s_base as *mut (f32, u16), swiglu_limit, batch,
+                            );
+                        }
+                    },
                     #[cfg(not(target_arch = "x86_64"))]
-                    CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => {
+                    CpuColdBackend::Vex256 | CpuColdBackend::Evex256 | CpuColdBackend::Evex512 => {
                         unreachable!("SIMD backend selected on non-x86_64")
                     }
                     CpuColdBackend::Scalar => {
@@ -3591,6 +3669,18 @@ fn run_qwen4_cold_experts_masked_add_impl(
                     }
                 },
                 #[cfg(target_arch = "x86_64")]
+                CpuColdBackend::Evex512 => unsafe {
+                    loop {
+                        let (i0, i1) = stage2_fetch_chunk!();
+                        if i0 >= i1 { continue; }
+                        stage2_range_evex512(
+                            i0, i1, experts, active_idx_ref, tok_lists_ref, tok_lens_ref,
+                            tasks_ref, xq, g_ptr, batch,
+                            local_p23.as_mut_ptr(), local_q4.as_mut_ptr(),
+                        );
+                    }
+                },
+                #[cfg(target_arch = "x86_64")]
                 CpuColdBackend::Vex256 => unsafe {
                     loop {
                         let (i0, i1) = stage2_fetch_chunk!();
@@ -3603,7 +3693,7 @@ fn run_qwen4_cold_experts_masked_add_impl(
                     }
                 },
                 #[cfg(not(target_arch = "x86_64"))]
-                CpuColdBackend::Vex256 | CpuColdBackend::Evex256 => {
+                CpuColdBackend::Vex256 | CpuColdBackend::Evex256 | CpuColdBackend::Evex512 => {
                     unreachable!("SIMD backend selected on non-x86_64")
                 }
                 CpuColdBackend::Scalar => {
@@ -5038,7 +5128,7 @@ mod tests {
         let mut backends = vec![CpuColdBackend::Scalar];
         let mut executed = vec!["scalar"];
         let mut skipped = Vec::new();
-        for b in [CpuColdBackend::Vex256, CpuColdBackend::Evex256] {
+        for b in [CpuColdBackend::Vex256, CpuColdBackend::Evex256, CpuColdBackend::Evex512] {
             if b.supports(features) {
                 backends.push(b);
                 executed.push(b.name());
@@ -5093,6 +5183,13 @@ mod tests {
                     dot_p23_evex_masked::<false>(b.as_ptr(), std::ptr::null(), sc, xq, toks)
                 }
             },
+            CpuColdBackend::Evex512 => unsafe {
+                if q3 {
+                    dot_p23_evex512_masked::<true>(b.as_ptr(), l.unwrap().as_ptr(), sc, xq, toks)
+                } else {
+                    dot_p23_evex512_masked::<false>(b.as_ptr(), std::ptr::null(), sc, xq, toks)
+                }
+            },
         }
     }
 
@@ -5129,6 +5226,7 @@ mod tests {
             CpuColdBackend::Scalar => dot_q4_scalar_masked(p, sc, xq, toks),
             CpuColdBackend::Vex256 => unsafe { dot_q4_vnni_masked(p.as_ptr(), sc, xq, toks) },
             CpuColdBackend::Evex256 => unsafe { dot_q4_evex_masked(p.as_ptr(), sc, xq, toks) },
+            CpuColdBackend::Evex512 => unsafe { dot_q4_evex512_masked(p.as_ptr(), sc, xq, toks) },
         }
     }
 
@@ -5818,6 +5916,7 @@ mod tests {
                 CpuColdBackend::Scalar => (pair_p23_scalar_nt1, "scalar"),
                 CpuColdBackend::Vex256 => (dot_pair_p23_vnni_nt::<true, 1>, "vex256"),
                 CpuColdBackend::Evex256 => (dot_pair_p23_evex_nt::<true, 1>, "evex256"),
+                CpuColdBackend::Evex512 => (dot_pair_p23_evex512_nt::<true, 1>, "evex512"),
             };
             let pool12 = CpuSpinPool::new(12);
             let t_dot = Instant::now();
@@ -6003,53 +6102,130 @@ mod tests {
     }
 
     #[test]
+    fn p23_only_public_entry_matches_full_input_q2_q3() {
+        // Mirrors live_engine.rs: update_p23_only_from_canonical_i8 is used when the cold
+        // list contains only Q2/Q3 views; verify it yields identical results to the full
+        // canonical update on the same packed FQE bytes and synthetic canonical activations.
+        let (b2, l1, _q4) = build_synthetic_fqe_expert(0x2300_2300);
+        let pool = CpuSpinPool::new(2);
+        let mut scratch = Qwen4CpuScratch::new();
+        let batch = 3usize;
+        let mut canon = [[0i8; Q4_HIDDEN]; Q4_MAX_BATCH];
+        let mut inv_sc = [0.0f32; Q4_MAX_BATCH];
+        let mut rng = Rng::new(0x2300_2026);
+        for t in 0..batch {
+            inv_sc[t] = 0.013 * (t as f32 + 1.0);
+            for i in 0..Q4_HIDDEN {
+                canon[t][i] = ((rng.next_f32() * 254.0).round() as i32 - 127).clamp(-127, 127) as i8;
+            }
+        }
+        let mut xq_full = Qwen4QuantInputBatch::default();
+        xq_full.update_from_canonical_i8(&canon[..batch], &inv_sc[..batch]);
+        let mut xq_p23 = Qwen4QuantInputBatch::default();
+        xq_p23.update_p23_only_from_canonical_i8(&canon[..batch], &inv_sc[..batch]);
+        let views = [
+            (Qwen4ColdExpertView::Q2(&b2), 0b101u8, [0.19f32, 0.0, 0.31, 0.0]),
+            (Qwen4ColdExpertView::Q3(&b2, &l1), 0b110u8, [0.0, 0.23, 0.29, 0.0]),
+        ];
+        for keep_k in [Q4_MOE_INTER, Q4_DEFAULT_KEEP_K] {
+            let mut y_ref = vec![0.25f32; batch * Q4_HIDDEN];
+            run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                &pool, &mut scratch, &views, &xq_full, keep_k, 1, None,
+                CpuColdBackend::Scalar, &mut y_ref,
+            );
+            let mut y_p23 = vec![0.25f32; batch * Q4_HIDDEN];
+            run_qwen4_cold_experts_masked_add_with_scratch_and_backend(
+                &pool, &mut scratch, &views, &xq_p23, keep_k, 1, None,
+                CpuColdBackend::Scalar, &mut y_p23,
+            );
+            let max_diff = y_p23.iter().zip(y_ref.iter())
+                .map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-6,
+                "p23-only input diverged from full input keep_k={keep_k} max_diff={max_diff}");
+        }
+    }
+
+    #[test]
     fn backend_selection_synthetic_features() {
-        let zen4 = CpuIsaFeatures {
-            avx2: true, fma: true, avx_vnni: false,
-            avx512f: true, avx512vl: true, avx512_vnni: true,
+        let all = CpuIsaFeatures {
+            avx2: true, fma: true, avx_vnni: true,
+            avx512f: true, avx512bw: true, avx512vl: true, avx512_vnni: true,
         };
-        assert_eq!(CpuColdBackend::select(zen4), CpuColdBackend::Evex256);
-        assert!(CpuColdBackend::Evex256.supports(zen4));
-        assert!(!CpuColdBackend::Vex256.supports(zen4));
-        assert!(CpuColdBackend::Vex256.validate(zen4).is_err());
-        assert!(CpuColdBackend::Scalar.supports(zen4));
-        assert!(CpuColdBackend::Evex256.validate(zen4).is_ok());
-
+        let no_vex_vnni = CpuIsaFeatures { avx_vnni: false, ..all };
+        let zen4 = CpuIsaFeatures { avx512bw: false, ..no_vex_vnni };
+        let no_vl = CpuIsaFeatures { avx512vl: false, ..all };
+        let bw_no_vl_no_avxvnni = CpuIsaFeatures { avx512vl: false, avx_vnni: false, ..all };
         let intel_avx_vnni = CpuIsaFeatures {
-            avx2: true, fma: true, avx_vnni: true,
-            avx512f: false, avx512vl: false, avx512_vnni: false,
+            avx_vnni: true, avx512f: false, avx512bw: false, avx512vl: false, avx512_vnni: false,
+            ..all
         };
-        assert_eq!(CpuColdBackend::select(intel_avx_vnni), CpuColdBackend::Vex256);
-        assert!(CpuColdBackend::Vex256.supports(intel_avx_vnni));
-        assert!(!CpuColdBackend::Evex256.supports(intel_avx_vnni));
-        assert!(CpuColdBackend::Evex256.validate(intel_avx_vnni).is_err());
-
-        let avx512_vnni_only = CpuIsaFeatures {
-            avx2: true, fma: true, avx_vnni: false,
-            avx512f: true, avx512vl: true, avx512_vnni: true,
-        };
-        assert_eq!(CpuColdBackend::select(avx512_vnni_only), CpuColdBackend::Evex256);
-
-        let both_vnni = CpuIsaFeatures {
-            avx2: true, fma: true, avx_vnni: true,
-            avx512f: true, avx512vl: true, avx512_vnni: true,
-        };
-        assert_eq!(CpuColdBackend::select(both_vnni), CpuColdBackend::Evex256);
-
         let avx2_only = CpuIsaFeatures {
-            avx2: true, fma: true, avx_vnni: false,
-            avx512f: false, avx512vl: false, avx512_vnni: false,
+            avx_vnni: false, avx512f: false, avx512bw: false, avx512vl: false, avx512_vnni: false,
+            ..all
         };
+
+        // Row 1: AVX2/FMA, no VNNI of either flavor.
         assert_eq!(CpuColdBackend::select(avx2_only), CpuColdBackend::Scalar);
         assert!(!CpuColdBackend::Vex256.supports(avx2_only));
         assert!(!CpuColdBackend::Evex256.supports(avx2_only));
+        assert!(!CpuColdBackend::Evex512.supports(avx2_only));
 
-        let no_fma = CpuIsaFeatures { fma: false, ..zen4 };
+        // Row 2: VEX AVX-VNNI only.
+        assert_eq!(CpuColdBackend::select(intel_avx_vnni), CpuColdBackend::Vex256);
+        assert!(CpuColdBackend::Vex256.supports(intel_avx_vnni));
+        assert!(!CpuColdBackend::Evex256.supports(intel_avx_vnni));
+        assert!(!CpuColdBackend::Evex512.supports(intel_avx_vnni));
+
+        // Row 3: Zen 4 — AVX512F/VL/VNNI, no BW, no VEX-VNNI.
+        assert_eq!(CpuColdBackend::select(zen4), CpuColdBackend::Evex256);
+        assert!(CpuColdBackend::Evex256.supports(zen4));
+        assert!(CpuColdBackend::Evex256.validate(zen4).is_ok());
+        assert!(!CpuColdBackend::Evex512.supports(zen4));
+        let zen4_512_err = CpuColdBackend::Evex512.validate(zen4).unwrap_err();
+        assert!(zen4_512_err.contains("avx512bw"), "unexpected: {zen4_512_err}");
+
+        // Row 4: AVX512F/BW/VNNI, no VL, no VEX-VNNI.
+        assert_eq!(CpuColdBackend::select(bw_no_vl_no_avxvnni), CpuColdBackend::Scalar);
+        let no_vl_256_err = CpuColdBackend::Evex256.validate(bw_no_vl_no_avxvnni).unwrap_err();
+        assert!(no_vl_256_err.contains("avx512vl"), "unexpected: {no_vl_256_err}");
+        assert!(CpuColdBackend::Evex512.supports(bw_no_vl_no_avxvnni));
+        assert!(CpuColdBackend::Evex512.validate(bw_no_vl_no_avxvnni).is_ok());
+
+        // Row 5: AVX512F/BW/VNNI without VL, with VEX-VNNI.
+        assert_eq!(CpuColdBackend::select(no_vl), CpuColdBackend::Vex256);
+        assert!(CpuColdBackend::Vex256.supports(no_vl));
+        assert!(!CpuColdBackend::Evex256.supports(no_vl));
+        assert!(CpuColdBackend::Evex256.validate(no_vl).unwrap_err().contains("avx512vl"));
+        assert!(CpuColdBackend::Evex512.supports(no_vl));
+
+        // Row 6: AVX512F/BW/VL/VNNI, no VEX-VNNI.
+        assert_eq!(CpuColdBackend::select(no_vex_vnni), CpuColdBackend::Evex256);
+        assert!(CpuColdBackend::Evex256.supports(no_vex_vnni));
+        assert!(CpuColdBackend::Evex512.supports(no_vex_vnni));
+
+        // Row 7: both VNNI families and all flags — auto MUST still choose Evex256.
+        assert_eq!(CpuColdBackend::select(all), CpuColdBackend::Evex256);
+        assert!(CpuColdBackend::Vex256.supports(all));
+        assert!(CpuColdBackend::Evex256.supports(all));
+        assert!(CpuColdBackend::Evex512.supports(all));
+
+        // Row 8: no AVX2/FMA (or non-x86 with all false).
+        let no_fma = CpuIsaFeatures { fma: false, ..all };
         assert_eq!(CpuColdBackend::select(no_fma), CpuColdBackend::Scalar);
         assert!(CpuColdBackend::Evex256.validate(no_fma).unwrap_err().contains("fma"));
-        let no_avx2 = CpuIsaFeatures { avx2: false, ..zen4 };
+        assert!(CpuColdBackend::Evex512.validate(no_fma).unwrap_err().contains("fma"));
+        let no_avx2 = CpuIsaFeatures { avx2: false, ..all };
         assert_eq!(CpuColdBackend::select(no_avx2), CpuColdBackend::Scalar);
         assert!(CpuColdBackend::Evex256.validate(no_avx2).unwrap_err().contains("avx2"));
+        assert!(CpuColdBackend::Evex512.validate(no_avx2).unwrap_err().contains("avx2"));
+        let non_x86 = CpuIsaFeatures {
+            avx2: false, fma: false, avx_vnni: false,
+            avx512f: false, avx512bw: false, avx512vl: false, avx512_vnni: false,
+        };
+        assert_eq!(CpuColdBackend::select(non_x86), CpuColdBackend::Scalar);
+        assert!(!CpuColdBackend::Vex256.supports(non_x86));
+        assert!(!CpuColdBackend::Evex256.supports(non_x86));
+        assert!(!CpuColdBackend::Evex512.supports(non_x86));
 
         for b in CpuColdBackend::ALL {
             assert_eq!(CpuColdBackend::from_name(b.name()), Some(b));
@@ -6057,6 +6233,7 @@ mod tests {
         }
         assert_eq!(CpuColdBackend::from_name("vex"), Some(CpuColdBackend::Vex256));
         assert_eq!(CpuColdBackend::from_name("evex"), Some(CpuColdBackend::Evex256));
+        assert_eq!(CpuColdBackend::from_name("evex-512"), Some(CpuColdBackend::Evex512));
         assert!(CpuColdBackend::from_name("bogus").is_none());
         assert_eq!(CpuColdBackend::detect(), CpuColdBackend::select(CpuIsaFeatures::detect()));
     }
@@ -6433,8 +6610,7 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     fn zmm512_available_for_test() -> bool {
-        let f = CpuIsaFeatures::detect();
-        f.avx2 && f.fma && f.avx512f && f.avx512_vnni && std::arch::is_x86_feature_detected!("avx512bw")
+        CpuColdBackend::Evex512.supports(CpuIsaFeatures::detect())
     }
 
     #[test]
@@ -6574,6 +6750,120 @@ mod tests {
                     2 => { check_pair512_p23!(false, 2, toks); check_pair512_p23!(true, 2, toks); check_pair512_q4!(2, toks); }
                     3 => { check_pair512_p23!(false, 3, toks); check_pair512_p23!(true, 3, toks); check_pair512_q4!(3, toks); }
                     _ => { check_pair512_p23!(false, 4, toks); check_pair512_p23!(true, 4, toks); check_pair512_q4!(4, toks); }
+                }
+            }
+        }
+    }
+
+
+    /// Child half of `backend_env_process_matrix`: runs in a separate process so
+    /// environment changes cannot race with parallel tests in the parent.
+    #[test]
+    fn env_backend_probe_child() {
+        let Some(label) = std::env::var_os("FLACT_ENV_PROBE_NAME") else {
+            eprintln!("[env-probe-child] not invoked by parent; skipping");
+            return;
+        };
+        let label = label.to_string_lossy().into_owned();
+        match std::panic::catch_unwind(resolve_cpu_cold_backend) {
+            Ok(b) => println!("ENV_PROBE label={} status=ok backend={}", label, b.name()),
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else {
+                    "panic without string payload".to_string()
+                };
+                println!("ENV_PROBE label={} status=err message={}", label, msg.replace('\n', " "));
+            }
+        }
+    }
+
+    #[test]
+    fn backend_env_process_matrix() {
+        use std::process::Command;
+        let exe = std::env::current_exe().expect("current test executable");
+        let features = CpuIsaFeatures::detect();
+        let auto_expected = CpuColdBackend::select(features);
+
+        struct Case {
+            label: &'static str,
+            value: Option<&'static str>,
+            expected: Result<CpuColdBackend, &'static str>,
+        }
+        let cases = [
+            Case { label: "unset", value: None, expected: Ok(auto_expected) },
+            Case { label: "empty", value: Some(""), expected: Ok(auto_expected) },
+            Case { label: "auto-whitespace-case", value: Some("  AuTo  "), expected: Ok(auto_expected) },
+            Case {
+                label: "explicit-evex512",
+                value: Some("EVEX512"),
+                expected: if CpuColdBackend::Evex512.supports(features) {
+                    Ok(CpuColdBackend::Evex512)
+                } else {
+                    Err("not supported")
+                },
+            },
+            Case {
+                label: "alias-evex",
+                value: Some("evex"),
+                expected: if CpuColdBackend::Evex256.supports(features) {
+                    Ok(CpuColdBackend::Evex256)
+                } else {
+                    Err("not supported")
+                },
+            },
+            Case {
+                label: "alias-avx512-vnni",
+                value: Some("avx512-vnni"),
+                expected: if CpuColdBackend::Evex256.supports(features) {
+                    Ok(CpuColdBackend::Evex256)
+                } else {
+                    Err("not supported")
+                },
+            },
+            Case {
+                label: "alias-vex",
+                value: Some("vex"),
+                expected: if CpuColdBackend::Vex256.supports(features) {
+                    Ok(CpuColdBackend::Vex256)
+                } else {
+                    Err("not supported")
+                },
+            },
+            Case { label: "invalid-value", value: Some("bogus-backend"), expected: Err("invalid") },
+        ];
+
+        for c in cases {
+            let mut cmd = Command::new(&exe);
+            cmd.args(["--exact", "cpu_cold::tests::env_backend_probe_child", "--nocapture", "--test-threads=1"]);
+            cmd.env_remove(CpuColdBackend::ENV_VAR);
+            if let Some(v) = c.value {
+                cmd.env(CpuColdBackend::ENV_VAR, v);
+            }
+            cmd.env("FLACT_ENV_PROBE_NAME", c.label);
+            let out = cmd.output().expect("spawn env probe child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stdout.lines().chain(stderr.lines())
+                .find(|l| l.contains("ENV_PROBE label="))
+                .unwrap_or_else(|| panic!("[{}] missing ENV_PROBE marker; stdout={stdout} stderr={stderr}", c.label));
+            eprintln!("[env-matrix] {line}");
+            match c.expected {
+                Ok(b) => {
+                    assert!(out.status.success(), "[{}] child failed: {line}\n{stderr}", c.label);
+                    assert!(line.contains("status=ok"), "[{}] expected ok: {line}", c.label);
+                    assert!(line.contains(&format!("backend={}", b.name())),
+                        "[{}] expected backend {}: {line}", c.label, b.name());
+                }
+                Err(needle) => {
+                    assert!(line.contains("status=err"), "[{}] expected error: {line}", c.label);
+                    if needle == "invalid" {
+                        assert!(line.contains("invalid"), "[{}] expected invalid diagnostic: {line}", c.label);
+                    } else {
+                        assert!(line.contains("not supported"), "[{}] expected unsupported diagnostic: {line}", c.label);
+                    }
                 }
             }
         }
