@@ -1,8 +1,10 @@
 //! Zero-dependency Multi-Shard GGUF v3 Parser & Bit-Accurate GGML Dequantizer for `Qwen4-35B-A3B`.
 //!
-//! Supports all 9 GGML tensor types present in `Qwen4-35B-A3B-UD-IQ4_XS`:
+//! Supports all 10 GGML tensor types present in `Qwen4-35B-A3B-UD-IQ4_XS` and
+//! `OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF` (Q4_K_M):
 //!   - `0  = F32`    (4 B / elem)
 //!   - `1  = F16`    (2 B / elem, IEEE 754 binary16)
+//!   - `6  = Q5_0`   (QK = 32,  22 B / block; OpenUncensored PLE table)
 //!   - `8  = Q8_0`   (QK = 32,  34 B / block)
 //!   - `12 = Q4_K`   (QK_K = 256, 144 B / block)
 //!   - `13 = Q5_K`   (QK_K = 256, 176 B / block)
@@ -17,8 +19,8 @@
 //!   - `dims[2]` is the batch / expert axis (e.g. `256` experts).
 //!
 //! Also provides zero-copy [`EngramPleView`] for `< 200 ns` direct mmap lookup into the 20.5B-param
-//! `per_layer_token_embd.weight` (`[128, 160_003_584]`, `IQ4_NL`, `72 B/row`) without ever copying
-//! or recompiling the Engram table.
+//! `per_layer_token_embd.weight` (`[128, 160_003_584]`, `IQ4_NL` 72 B/row or `Q5_0` 88 B/row)
+//! without ever copying or recompiling the Engram table.
 
 use flact_core::safetensors::MmapFile;
 use std::collections::HashMap;
@@ -39,6 +41,7 @@ pub const KVALUES_IQ4NL: [i8; 16] = [
 pub enum GgmlType {
     F32 = 0,
     F16 = 1,
+    Q5_0 = 6,
     Q8_0 = 8,
     Q4_K = 12,
     Q5_K = 13,
@@ -53,6 +56,7 @@ impl GgmlType {
         match v {
             0 => Ok(Self::F32),
             1 => Ok(Self::F16),
+            6 => Ok(Self::Q5_0),
             8 => Ok(Self::Q8_0),
             12 => Ok(Self::Q4_K),
             13 => Ok(Self::Q5_K),
@@ -69,7 +73,7 @@ impl GgmlType {
     pub const fn block_elems(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q8_0 | Self::IQ4_NL => 32,
+            Self::Q5_0 | Self::Q8_0 | Self::IQ4_NL => 32,
             Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::IQ4_XS => 256,
         }
     }
@@ -80,6 +84,7 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
+            Self::Q5_0 => 22,
             Self::Q8_0 => 34,
             Self::Q4_K => 144,
             Self::Q5_K => 176,
@@ -211,6 +216,22 @@ pub fn dequant_row(
         GgmlType::BF16 => {
             for (o, ch) in dst.iter_mut().zip(src_bytes[..need_bytes].chunks_exact(2)) {
                 *o = bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
+            }
+        }
+        GgmlType::Q5_0 => {
+            let nb = n_elems / 32;
+            for i in 0..nb {
+                let blk = &src_bytes[i * 22..(i + 1) * 22];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                let qs = &blk[6..22];
+                let y = &mut dst[i * 32..(i + 1) * 32];
+                for j in 0..16 {
+                    let x0 = ((qs[j] & 0x0F) as i32) | ((((qh >> j) << 4) & 0x10) as i32);
+                    let x1 = ((qs[j] >> 4) as i32) | (((qh >> (j + 12)) & 0x10) as i32);
+                    y[j] = d * ((x0 - 16) as f32);
+                    y[j + 16] = d * ((x1 - 16) as f32);
+                }
             }
         }
         GgmlType::Q8_0 => {
@@ -780,7 +801,7 @@ impl SplitGguf {
         }
         let mut shards = Vec::with_capacity(paths.len());
         let mut kv = HashMap::new();
-        let mut tensors = HashMap::new();
+        let mut tensors: HashMap<String, TensorInfo> = HashMap::new();
         let mut alignments = Vec::with_capacity(paths.len());
 
         for (shard_idx, &path) in paths.iter().enumerate() {
@@ -825,8 +846,14 @@ impl SplitGguf {
                         shard_align = a;
                     }
                 }
-                // Keep first shard's metadata on collision (split shards only override split.* keys).
-                kv.entry(key).or_insert(val);
+                // Keep first shard's metadata on collision, except qwen4exp.*: an MTP sidecar
+                // carries the complete 41-layer metadata (block_count/nextn/recurrent_layers)
+                // while a --no-mtp main GGUF only describes the 40 trunk layers.
+                if key.starts_with("qwen4exp.") {
+                    kv.insert(key, val);
+                } else {
+                    kv.entry(key).or_insert(val);
+                }
             }
 
             let mut pending = Vec::with_capacity(tensor_count);
@@ -882,6 +909,17 @@ impl SplitGguf {
                         bytes.len()
                     ));
                 }
+                // A sidecar GGUF (e.g. OpenUncensored's separate MTP head) may repeat shared
+                // token_embd.weight/output.weight with identical metadata; keep the first copy.
+                if let Some(existing) = tensors.get(&name) {
+                    if existing.dims == dims && existing.ggml_type == ggml_type {
+                        continue;
+                    }
+                    return Err(format!(
+                        "duplicate GGUF tensor '{}' with conflicting metadata",
+                        name
+                    ));
+                }
                 let info = TensorInfo {
                     name: name.clone(),
                     shard_idx,
@@ -890,9 +928,7 @@ impl SplitGguf {
                     byte_offset,
                     byte_len,
                 };
-                if tensors.insert(name.clone(), info).is_some() {
-                    return Err(format!("duplicate GGUF tensor '{}'", name));
-                }
+                tensors.insert(name.clone(), info);
             }
 
             alignments.push(shard_align);
@@ -1033,7 +1069,7 @@ impl SplitGguf {
     }
 
     /// Return a zero-copy [`EngramPleView`] directly into the mmap'd `per_layer_token_embd.weight`
-    /// (`[128, 160_003_584]`, `IQ4_NL`) for `< 200 ns` single-row lookups.
+    /// (`[128, 160_003_584]`, `IQ4_NL` or `Q5_0`) for `< 200 ns` single-row lookups.
     pub fn engram_ple_view(&self) -> Result<EngramPleView<'_>, String> {
         let (info, raw) = self.tensor_bytes("per_layer_token_embd.weight")?;
         if info.dims.len() != 2 || info.dims[0] != 128 {
@@ -1042,15 +1078,21 @@ impl SplitGguf {
                 info.dims
             ));
         }
-        if info.ggml_type != GgmlType::IQ4_NL {
-            return Err(format!(
-                "unexpected per_layer_token_embd.weight type {:?} (expected IQ4_NL)",
-                info.ggml_type
-            ));
-        }
+        let row_bytes = match info.ggml_type {
+            GgmlType::IQ4_NL => 4 * 18,
+            GgmlType::Q5_0 => 4 * 22,
+            other => {
+                return Err(format!(
+                    "unexpected per_layer_token_embd.weight type {:?} (expected IQ4_NL or Q5_0)",
+                    other
+                ));
+            }
+        };
         Ok(EngramPleView {
             data: raw,
             num_rows: info.dims[1],
+            row_bytes,
+            ggml_type: info.ggml_type,
         })
     }
 
@@ -1108,16 +1150,19 @@ impl SplitGguf {
     }
 }
 
-/// Zero-copy view into `per_layer_token_embd.weight` (`[128, N]`, `IQ4_NL`, `4 × 18 = 72 B/row`).
+/// Zero-copy view into `per_layer_token_embd.weight` (`[128, N]`, `IQ4_NL` 72 B/row or `Q5_0` 88 B/row).
 #[derive(Clone, Copy)]
 pub struct EngramPleView<'a> {
     data: &'a [u8],
     num_rows: usize,
+    row_bytes: usize,
+    ggml_type: GgmlType,
 }
 
 impl<'a> EngramPleView<'a> {
     pub const ROW_ELEMS: usize = 128;
-    pub const ROW_BYTES: usize = 4 * 18; // 72 bytes per 128-element IQ4_NL row
+    pub const ROW_BYTES_IQ4NL: usize = 4 * 18;
+    pub const ROW_BYTES_Q5_0: usize = 4 * 22;
 
     #[inline]
     pub fn num_rows(&self) -> usize {
@@ -1130,9 +1175,9 @@ impl<'a> EngramPleView<'a> {
     pub fn prefetch_rows(&self, rows: &[usize]) {
         for &row_idx in rows {
             if row_idx < self.num_rows {
-                let off = row_idx * Self::ROW_BYTES;
+                let off = row_idx * self.row_bytes;
                 flact_core::safetensors::advise_slice_willneed(
-                    &self.data[off..off + Self::ROW_BYTES],
+                    &self.data[off..off + self.row_bytes],
                 );
             }
         }
@@ -1147,17 +1192,37 @@ impl<'a> EngramPleView<'a> {
             row_idx,
             self.num_rows
         );
-        let row = &self.data[row_idx * Self::ROW_BYTES..(row_idx + 1) * Self::ROW_BYTES];
-        for b in 0..4 {
-            let blk = &row[b * 18..(b + 1) * 18];
-            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-            let qs = &blk[2..18];
-            let base = b * 32;
-            for j in 0..16 {
-                let byte = qs[j];
-                out[base + j] = d * (KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32);
-                out[base + 16 + j] = d * (KVALUES_IQ4NL[(byte >> 4) as usize] as f32);
+        let row = &self.data[row_idx * self.row_bytes..(row_idx + 1) * self.row_bytes];
+        match self.ggml_type {
+            GgmlType::IQ4_NL => {
+                for b in 0..4 {
+                    let blk = &row[b * 18..(b + 1) * 18];
+                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    let qs = &blk[2..18];
+                    let base = b * 32;
+                    for j in 0..16 {
+                        let byte = qs[j];
+                        out[base + j] = d * (KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32);
+                        out[base + 16 + j] = d * (KVALUES_IQ4NL[(byte >> 4) as usize] as f32);
+                    }
+                }
             }
+            GgmlType::Q5_0 => {
+                for b in 0..4 {
+                    let blk = &row[b * 22..(b + 1) * 22];
+                    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                    let qs = &blk[6..22];
+                    let base = b * 32;
+                    for j in 0..16 {
+                        let x0 = ((qs[j] & 0x0F) as i32) | ((((qh >> j) << 4) & 0x10) as i32);
+                        let x1 = ((qs[j] >> 4) as i32) | (((qh >> (j + 12)) & 0x10) as i32);
+                        out[base + j] = d * ((x0 - 16) as f32);
+                        out[base + 16 + j] = d * ((x1 - 16) as f32);
+                    }
+                }
+            }
+            other => unreachable!("EngramPleView unexpected type {:?}", other),
         }
     }
 }
@@ -1754,5 +1819,45 @@ mod tests {
 
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn test_q5_0_dequant_and_engram_view() {
+        // Simple block: d=1.0, qh lower 16 bits set -> first 16 elems = 0, next 16 = -16.
+        let mut simple = Vec::new();
+        simple.extend_from_slice(&f32_to_f16(1.0).to_le_bytes());
+        simple.extend_from_slice(&0x0000_FFFFu32.to_le_bytes());
+        simple.extend_from_slice(&[0u8; 16]);
+        let mut out = [0.0f32; 32];
+        dequant_row(GgmlType::Q5_0, &simple, 32, &mut out).unwrap();
+        for j in 0..16 {
+            assert_eq!(out[j], 0.0);
+            assert_eq!(out[j + 16], -16.0);
+        }
+
+        // Full 128-element Q5_0 row (4 blocks) through both dequant_row and EngramPleView.
+        let mut row_bytes = Vec::new();
+        for b in 0..4usize {
+            row_bytes.extend_from_slice(&f32_to_f16(0.25).to_le_bytes());
+            let qh: u32 = 0xA5C3_5A3C ^ ((b as u32) * 0x1111_1111);
+            row_bytes.extend_from_slice(&qh.to_le_bytes());
+            for j in 0..16usize {
+                let lo = ((b * 5 + j * 7 + 3) & 0x0F) as u8;
+                let hi = ((b * 11 + j * 3 + 5) & 0x0F) as u8;
+                row_bytes.push(lo | (hi << 4));
+            }
+        }
+        assert_eq!(row_bytes.len(), EngramPleView::ROW_BYTES_Q5_0);
+        let mut expected = [0.0f32; 128];
+        dequant_row(GgmlType::Q5_0, &row_bytes, 128, &mut expected).unwrap();
+        let view = EngramPleView {
+            data: &row_bytes,
+            num_rows: 1,
+            row_bytes: EngramPleView::ROW_BYTES_Q5_0,
+            ggml_type: GgmlType::Q5_0,
+        };
+        let mut actual = [0.0f32; 128];
+        view.lookup_row(0, &mut actual);
+        assert_close(&actual, &expected, 0.0, "Q5_0 EngramPleView");
     }
 }

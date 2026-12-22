@@ -19,6 +19,10 @@ fn main() {
         env::var("FLACT_QWEN4_GGUF2")
             .unwrap_or_else(|_| "./Qwen4-35B-A3B-00002-of-00002.gguf".to_string()),
     );
+    let mut mtp_gguf: Option<PathBuf> = env::var("FLACT_QWEN4_MTP_GGUF")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let mut out_dir = PathBuf::from(
         env::var("FLACT_QWEN4_DATA_DIR").unwrap_or_else(|_| "./qwen4-compiled".to_string()),
     );
@@ -31,6 +35,7 @@ fn main() {
         match args[i].as_str() {
             "--gguf1" => { i += 1; gguf1 = PathBuf::from(&args[i]); }
             "--gguf2" => { i += 1; gguf2 = PathBuf::from(&args[i]); }
+            "--mtp-gguf" => { i += 1; mtp_gguf = Some(PathBuf::from(&args[i])); }
             "--out-dir" => { i += 1; out_dir = PathBuf::from(&args[i]); }
             "--n-q4" => { i += 1; n_q4 = args[i].parse().unwrap_or(n_q4); }
             "--threads" => { i += 1; n_threads = args[i].parse().unwrap_or(n_threads); }
@@ -40,11 +45,19 @@ fn main() {
         i += 1;
     }
 
-    let paths: Vec<&Path> = if gguf2.exists() {
-        vec![gguf1.as_path(), gguf2.as_path()]
-    } else {
-        vec![gguf1.as_path()]
-    };
+    let mut paths: Vec<&Path> = vec![gguf1.as_path()];
+    if gguf2.exists() && gguf2.as_path() != gguf1.as_path() {
+        paths.push(gguf2.as_path());
+    }
+    if let Some(ref mtp) = mtp_gguf {
+        if !mtp.exists() {
+            eprintln!("ERROR: --mtp-gguf not found: {:?}", mtp);
+            std::process::exit(2);
+        }
+        if mtp.as_path() != gguf1.as_path() && mtp.as_path() != gguf2.as_path() {
+            paths.push(mtp.as_path());
+        }
+    }
 
     if backbone_only {
         let backbone_path = out_dir.join("qwen4_backbone.fqbb");
